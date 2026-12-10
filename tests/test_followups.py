@@ -1,0 +1,128 @@
+"""Server failures mid-reply, follow-up messages to the worker, and reading the worker's status."""
+import http.server
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from subcontract import core, harness as H  # noqa: E402
+
+_STATE = tempfile.TemporaryDirectory()
+core.STATE = Path(_STATE.name)
+
+
+def sse(*events):
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+TEXT = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Let me design this file"}}
+STOP = {"type": "message_stop"}
+STREAMS = {
+    "complete": sse(TEXT, STOP),
+    "cut": sse(TEXT),  # the server died mid-reply: no message_stop
+    "omlx_abort": sse({"type": "content_block_delta", "delta": {"type": "text_delta", "text":
+                       "\n\n[Error: Request aborted: process memory limit exceeded (usage 38.3 GB)]"}}, STOP),
+    "error_event": sse({"type": "error", "error": {"type": "api_error", "message": "out of memory"}}, STOP),
+}
+
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(STREAMS[json.loads(self.headers["x-case"])])
+
+    def log_message(self, *a):
+        pass
+
+
+class GatewayNoticesFailedReplies(unittest.TestCase):
+    def test_cases(self):
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        cfg = core.validate({"endpoints": {"t": {"base_url": "u", "api_key": "k", "model": "m"}}})
+        ep = dict(cfg["endpoints"]["t"], name="followup-test", base_url=f"http://127.0.0.1:{up.server_port}",
+                  api_key="REAL")
+        gw = core.Gateway(cfg, ep)
+        seen = {}
+        try:
+            for case in ("complete", "cut", "omlx_abort", "complete", "error_event"):
+                req = urllib.request.Request(gw.url + "/v1/messages", data=b'{"model":"m","stream":true}',
+                                             headers={"x-api-key": gw.token, "x-case": json.dumps(case)})
+                urllib.request.urlopen(req).read()
+                seen[case] = gw.last_failure and gw.last_failure["error"]
+        finally:
+            gw.close()
+            up.shutdown()
+            up.server_close()
+        self.assertIsNone(seen["complete"])  # a later success clears the failure
+        self.assertIn("before the reply was complete", seen["cut"])
+        self.assertIn("process memory limit exceeded", seen["omlx_abort"])
+        self.assertEqual(seen["error_event"], "out of memory")
+        self.assertEqual(len(gw.failures), 3)
+
+
+class Followups(unittest.TestCase):
+    cfg = core.validate({"endpoints": {"t": {"base_url": "u", "api_key": "k", "model": "m"}}})
+
+    def nxt(self, text="thinking aloud", failed=False, done=(), timed_out=False, code=0, left=3000):
+        r = core.next_followup(text, failed, list(done), timed_out, code, left, self.cfg)
+        return r and r[0]
+
+    def test_order(self):
+        self.assertEqual(self.nxt(failed=True), "server_retry")
+        self.assertEqual(self.nxt(failed=True, done=["server_retry"] * 2), "continue")  # retries used up
+        self.assertEqual(self.nxt(), "continue")
+        self.assertEqual(self.nxt(done=["continue"]), "report")
+        self.assertEqual(self.nxt(timed_out=True), "report")
+        self.assertIsNone(self.nxt(done=["continue", "report"]))
+        self.assertIsNone(self.nxt(text="STATUS: completed"))
+        self.assertIsNone(self.nxt(code=1))
+        self.assertIsNone(self.nxt(done=["continue"], left=10))
+
+    def test_messages_say_who_sends_them(self):
+        for text in (core.FINISH, core.CONTINUE, core.SERVER_RETRY):
+            self.assertIn("not from the user", text)
+
+
+class CodexAttempts(unittest.TestCase):
+    def test_each_attempt_has_its_own_files_and_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            job, cx = Path(d), H.Codex()
+            write = lambda n, events: cx.output_path(job, n).write_text("\n".join(json.dumps(e) for e in events))
+            write(0, [{"type": "thread.started", "thread_id": "abc"},
+                      {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}])
+            (job / "last-message-0.txt").write_text("hello")
+            write(1, [{"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}},
+                      {"type": "turn.completed", "usage": {"input_tokens": 30, "output_tokens": 5}}])
+            (job / "last-message-1.txt").write_text("STATUS: completed")
+            self.assertIn("last-message-2.txt", " ".join(cx.resume(job, {}, "m", [], None, "abc", "go", 2)))
+            first, second = cx.result(job, 0, False), cx.result(job, 1, False)
+            self.assertEqual((first["input"], first["text"]), (10, "hello"))
+            self.assertEqual((second["session"], second["input"], second["text"]), ("abc", 30, "STATUS: completed"))
+            self.assertEqual(cx.steps(job), ["exec: ls"])
+
+
+class Status(unittest.TestCase):
+    def test_only_real_status_lines(self):
+        cases = {
+            "x\nSTATUS: **completed**": "completed",
+            "## STATUS: partial\nmore": "partial",
+            "The report format requires STATUS: completed | partial | blocked | failed.": "unreported",
+            "the honest report is STATUS: partial (or failed?)": "unreported",
+            "STATUS: completed | partial | blocked | failed": "unreported",
+            "STATUS: partial\n...\nSTATUS: completed": "completed",
+            "nothing": "unreported",
+        }
+        for text, want in cases.items():
+            self.assertEqual(core.parse_status(text), want, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

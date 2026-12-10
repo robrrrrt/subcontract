@@ -1,0 +1,59 @@
+# subcontract configuration: ~/.config/subcontract/config.toml (mode 600 when it holds keys).
+# Read on every command, so edits apply to the next job; running jobs keep their values.
+
+harness = "auto"              # auto (match the parent agent), claude-code or codex; --harness overrides
+fallback_harness = "claude-code"  # used by auto when the parent isn't a known harness
+endpoint = "local"            # default endpoint below; --endpoint overrides
+
+timeout_seconds = 1800        # per-job worker limit, 60..14400; --timeout overrides. Time a job's requests
+                              # spend waiting for server capacity is added back, up to the same amount again
+check_timeout_seconds = 900   # per --check command, 10..7200
+max_concurrent = 8            # jobs at once across all sessions, 1..8; also the ceiling for the request limit
+max_requests = 0              # model requests in flight per endpoint, across all jobs, 0..64. 0 = adaptive:
+                              # learned from the server's queueing (first token held until another request
+                              # ends, or 429/503), stored per endpoint in the state folder. N pins it to N.
+capacity_probe_seconds = 300  # adaptive only: after this long with demand above the limit, try one more,
+                              # 60..7200; each further raise without a drop comes twice as fast and adds
+                              # twice as many, so capacity added on the server is found within minutes
+context_tokens = 131072       # per-worker context cap, 16384..1048576 (also capped by the model); compaction at 80%
+ready_timeout_seconds = 3     # readiness probe budget per request, 1..30
+max_queue = 2                 # not ready if OTHER clients have more active+waiting requests than this (oMLX /api/status)
+snapshot_max_mb = 500         # largest non-git folder copied
+summary_max_chars = 6000      # cap on the worker report printed to the parent
+instructions_max_chars = 8000 # cap on project instruction text the helper inlines; 0 lists paths only
+report_grace_seconds = 600    # after a timeout, time for one resumed turn asking for the report, 0..1800; 0 = off
+continue_nudges = 1           # a turn that ends early without the report is resumed with "continue" this often, 0..3
+server_retries = 2            # a reply the model server failed or cut off is resumed this often, 0..5
+interface_stop_identical = 3  # stop after this many identical tool-interface rejections (Claude Code); 0 = off
+interface_stop_consecutive = 5  # stop after this many consecutive rejections (Claude Code); 0 = off
+writable_paths = []           # extra host paths the sandbox may write (e.g. a package cache)
+# hide_paths = [...]          # host paths hidden inside the sandbox; default covers ~/.ssh, ~/.config, ~/.aws, agent homes
+
+effort = "high"               # "", low, medium, high, xhigh, max ("" sends none; Codex maps max to xhigh)
+co_author_email = ""          # email in the worker's Co-Authored-By trailer (name: the model id); "" = the
+                              # subcontract-worker GitHub account (367519190+subcontract-worker@users.noreply.github.com)
+network = false               # worker and checks may use the network (e.g. LAN services); --network sets it per
+                              # job. false: only the model server (and --web tools) are reachable
+
+[endpoints.local]
+base_url = "http://127.0.0.1:8000"      # server root; a trailing /v1 is removed
+api_key_env = "SUBCONTRACT_LOCAL_KEY"   # or api_key = "..." in this file
+apis = ["anthropic", "responses"]       # Anthropic Messages (Claude Code) and/or OpenAI Responses (Codex)
+model = "your-model-id"                 # any id from GET /v1/models; --model overrides
+# Sampling, optional: each value set here replaces what the harness sends on every model request to this
+# endpoint; unset values are left to the harness and server. Use the model's recommended settings, e.g.
+# for a reasoning coder: temperature = 0.6, top_p = 0.95, top_k = 20.
+# temperature = 0.6                     # 0..2
+# top_p = 0.95                          # 0..1
+# top_k = 20                            # 1..1000
+# web = false                           # true if the server offers web search and fetch at /v1/web/search and
+#                                       # /v1/web/fetch (oMLX does): --web then gives any worker web_search and
+#                                       # web_fetch through the web MCP bridge, network on or off
+# co_author = "Model Name <you@example.com>"  # the worker in the result's Co-Authored-By trailer;
+#                                       # default: the model id with co_author_email. The parent decides
+#                                       # whether to use it; subcontract never commits
+# server = "omlx"                      # which server this is, for server_admin (only "omlx" so far)
+# server_admin = false                  # true: read the server's own settings through its admin API (oMLX: needs
+#                                       # the main API key) to cap and seed the request limit, fill unset sampling
+#                                       # from the model's settings, preload the model before a job, and list
+#                                       # setting suggestions in `ready`. subcontract never changes server settings

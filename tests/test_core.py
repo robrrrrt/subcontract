@@ -1,0 +1,232 @@
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from subcontract import core, harness as H  # noqa: E402
+
+_STATE = tempfile.TemporaryDirectory()
+core.STATE = Path(_STATE.name)  # gateways create limiter state; keep tests out of the real state folder
+
+
+def config(**over):
+    data = {"endpoints": {"local": {"base_url": "http://h:8000/v1", "api_key": "k", "model": "m",
+                                  "apis": ["anthropic", "responses"]}}}
+    data.update(over)
+    return core.validate(data)
+
+
+class Config(unittest.TestCase):
+    def test_defaults_and_endpoint(self):
+        cfg = config()
+        self.assertEqual(cfg["endpoint"], "local")
+        self.assertEqual(cfg["endpoints"]["local"]["base_url"], "http://h:8000")
+        self.assertEqual((cfg["effort"], cfg["endpoints"]["local"]["sampling"]), ("high", {}))
+
+    def test_co_author(self):
+        cfg = config()
+        ep = cfg["endpoints"]["local"]
+        self.assertEqual(core.co_author(cfg, ep, ep["model"]),
+                         f"Co-Authored-By: {ep['model']} <367519190+subcontract-worker@users.noreply.github.com>")
+        cfg["co_author_email"] = "1+worker@users.noreply.github.com"
+        self.assertEqual(core.co_author(cfg, ep, "other-model"),
+                         "Co-Authored-By: other-model <1+worker@users.noreply.github.com>")
+        named = {**ep, "co_author": "Qwen 4 <q@example.org>"}
+        self.assertEqual(core.co_author(cfg, named, ep["model"]), "Co-Authored-By: Qwen 4 <q@example.org>")
+        self.assertIn("other-model", core.co_author(cfg, named, "other-model"))  # --model overrides the name
+        base = {"base_url": "http://h", "api_key": "k", "model": "m"}
+        for bad in ({"endpoints": {"e": {**base, "co_author": "Qwen 4"}}},
+                    {"co_author_email": "Qwen <q@x.org>", "endpoints": {"e": base}}):
+            with self.assertRaises(core.Problem):
+                core.validate(bad)
+
+    def test_rejections(self):
+        for over, msg in [({"effort": "huge"}, "effort"), ({"temperature": 0.6}, "per endpoint"),
+                          ({"endpoints": {"x": {"base_url": "u", "api_key": "k", "model": "m", "top_k": 2.5}}}, "top_k"),
+                          ({"harness": "cursor"}, "harness"), ({"timeout_seconds": 5}, "timeout"),
+                          ({"endpoints": {}}, "endpoints"), ({"endpoint": "nope"}, "not defined"),
+                          ({"endpoints": {"x": {"base_url": "u", "api_key": "k", "model": "m", "apis": ["grpc"]}}}, "apis")]:
+            with self.subTest(over=over), self.assertRaisesRegex(core.Problem, msg):
+                config(**over)
+
+    def test_api_key_env(self):
+        os.environ["SC_TEST_KEY"] = "secret"
+        cfg = config(endpoints={"e": {"base_url": "u", "api_key_env": "SC_TEST_KEY", "model": "m"}})
+        self.assertEqual(cfg["endpoints"]["e"]["api_key"], "secret")
+        self.assertEqual(cfg["endpoints"]["e"]["apis"], ["anthropic"])
+
+
+class Selection(unittest.TestCase):
+    def test_auto_matches_parent(self):
+        cfg, ep = config(), config()["endpoints"]["local"]
+        self.assertEqual(H.select(cfg, ep, environ={"CLAUDECODE": "1"})[0].name, "claude-code")
+        self.assertEqual(H.select(cfg, ep, environ={"CODEX_THREAD_ID": "t"})[0].name, "codex")
+        self.assertEqual(H.select(cfg, ep, environ={})[1], "fallback")
+
+    def test_auto_falls_back_to_compatible_api(self):
+        cfg = config(endpoints={"o": {"base_url": "u", "api_key": "k", "model": "m", "apis": ["responses"]}})
+        h, why = H.select(cfg, cfg["endpoints"]["o"], environ={"CLAUDECODE": "1"})
+        self.assertEqual((h.name, why), ("codex", "fallback"))
+
+    def test_explicit_incompatible(self):
+        cfg = config(endpoints={"o": {"base_url": "u", "api_key": "k", "model": "m", "apis": ["responses"]}})
+        with self.assertRaisesRegex(core.Problem, "anthropic"):
+            H.select(cfg, cfg["endpoints"]["o"], "claude-code")
+
+
+class Prompts(unittest.TestCase):
+    def test_rule_inlining_follows_the_harness(self):
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d)
+            (outer / "AGENTS.md").write_text("OUTER RULE")
+            repo = outer / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "AGENTS.md").write_text("REPO AGENTS")
+            cfg = config()
+            claude = core.compose_system(H.HARNESSES["claude-code"], "change", repo, cfg)
+            codex = core.compose_system(H.HARNESSES["codex"], "change", repo, cfg)
+            self.assertIn("OUTER RULE", claude)
+            self.assertIn("OUTER RULE", codex)
+            self.assertIn("REPO AGENTS", claude)       # no CLAUDE.md beside it, so Claude Code wouldn't load it
+            self.assertNotIn("REPO AGENTS", codex)     # Codex loads AGENTS.md itself
+            self.assertIn("network is blocked: only your model server is reachable.", claude)
+            cc = H.HARNESSES["claude-code"]
+            text = core.compose_system(cc, "inspect", repo, cfg, web=["web_search", "web_fetch"])
+            self.assertIn("reachable, plus the web tools.", text)
+            self.assertIn("web_search and web_fetch", text)
+            self.assertIn("search query", text)
+            text = core.compose_system(cc, "inspect", repo, cfg, network=True)
+            self.assertIn("local network", text)
+            self.assertNotIn("network is blocked", text)
+            self.assertIn("apply_patch", codex)
+
+    def test_status(self):
+        self.assertEqual(core.parse_status("x\nSTATUS: **completed**"), "completed")
+        self.assertEqual(core.parse_status("nothing"), "unreported")
+
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    seen = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        Upstream.seen.append((self.path, self.headers.get("x-api-key"), body))
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def log_message(self, *a):
+        pass
+
+
+class GatewayTests(unittest.TestCase):
+    def test_token_swap_and_sampling(self):
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        cfg = config()
+        ep = {"name": "t", "base_url": f"http://127.0.0.1:{up.server_port}", "api_key": "REAL",
+              "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}
+        gw = core.Gateway(cfg, ep)
+        try:
+            for path in ("/v1/messages", "/v1/responses"):
+                req = urllib.request.Request(gw.url + path, data=json.dumps({"model": "m", "temperature": 1}).encode(),
+                                             headers={"x-api-key": gw.token, "content-type": "application/json"})
+                self.assertEqual(json.load(urllib.request.urlopen(req)), {"ok": True})
+            bad = urllib.request.Request(gw.url + "/v1/messages", data=b"{}", headers={"x-api-key": "wrong"})
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(bad)
+        finally:
+            gw.close()
+            up.shutdown()
+            up.server_close()
+        self.assertEqual([s[0] for s in Upstream.seen], ["/v1/messages", "/v1/responses"])
+        for _, key, body in Upstream.seen:
+            self.assertEqual(key, "REAL")
+            self.assertEqual((body["temperature"], body["top_p"], body["top_k"]), (0.6, 0.95, 20))
+
+    def test_sampling_off(self):
+        self.assertEqual(core.apply_sampling(b'{"a":1}', config()["endpoints"]["local"]), b'{"a":1}')
+        ep = core.validate({"endpoints": {"e": {"base_url": "u", "api_key": "k", "model": "m", "top_k": 20}}})["endpoints"]["e"]
+        self.assertEqual(json.loads(core.apply_sampling(b'{"temperature":1}', ep)), {"temperature": 1, "top_k": 20})
+
+
+class Codex(unittest.TestCase):
+    def test_config_and_result(self):
+        cfg = config(effort="max")
+
+        class Gw:
+            url, token = "http://127.0.0.1:9", "t"
+        with tempfile.TemporaryDirectory() as d:
+            job = Path(d)
+            text = H.Codex().config_toml(job, cfg, "m", 1000, Gw, Path("/x"))
+            self.assertIn('model_reasoning_effort = "xhigh"', text)
+            self.assertIn('base_url = "http://127.0.0.1:9/v1"', text)
+            self.assertIn("model_auto_compact_token_limit = 800", text)
+            events = [{"type": "thread.started", "thread_id": "abc"},
+                      {"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}},
+                      {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}]
+            (job / "worker.jsonl").write_text("\n".join(json.dumps(e) for e in events))
+            (job / "last-message-0.txt").write_text("STATUS: completed")
+            r = H.Codex().result(job, 0, False)
+            self.assertEqual((r["session"], r["input"], r["output"], r["text"]), ("abc", 10, 2, "STATUS: completed"))
+            self.assertEqual(H.Codex().stats(job)["tool_calls"], 1)
+            self.assertEqual(H.Codex().steps(job), ["exec: ls"])
+
+
+class SnapshotAndApply(unittest.TestCase):
+    def test_round_trip(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as state:
+            old = core.STATE
+            core.STATE = Path(state)
+            try:
+                repo = Path(d) / "repo"
+                repo.mkdir()
+                run = lambda *a: subprocess.run(a, cwd=repo, check=True, capture_output=True)
+                run("git", "init", "-q")
+                (repo / "a.txt").write_text("one\n")
+                run("git", "add", "-A")
+                run("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+                (repo / "new.txt").write_text("untracked\n")
+                job = core.STATE / "jobs" / "j1"
+                job.mkdir(parents=True)
+                top, src = core.snapshot(job, repo, [], config())
+                self.assertTrue((src / "new.txt").exists())
+                (src / "a.txt").write_text("two\n")
+                (src / "outside.txt").write_text("x\n")
+                changed, violations, _ = core.collect_changes(job, src, [(src / "a.txt").resolve()])
+                self.assertEqual(sorted(c["path"] for c in changed), ["a.txt", "outside.txt"])
+                self.assertEqual(violations, ["outside.txt"])
+                (job / "job.json").write_text(json.dumps({"root": str(top)}))
+                (job / "result.json").write_text(json.dumps({"scope_violations": violations, "changed": changed}))
+                with self.assertRaisesRegex(core.Problem, "outside"):
+                    core.apply_patch(job)
+                core.apply_patch(job, force=True)
+                self.assertEqual((repo / "a.txt").read_text(), "two\n")
+            finally:
+                core.STATE = old
+
+
+class Sandbox(unittest.TestCase):
+    def test_hidden_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            secret_dir = Path(d) / "secret"
+            secret_dir.mkdir()
+            (secret_dir / "key").write_text("x")
+            secret_file = Path(d) / "token"
+            secret_file.write_text("y")
+            argv = core.sandbox_argv(Path(d) / "job", Path(d), config(hide_paths=[str(secret_dir), str(secret_file)]))
+            self.assertIn(["--tmpfs", str(secret_dir)], [argv[i:i + 2] for i in range(len(argv))])
+            self.assertIn(["/dev/null", str(secret_file)], [argv[i:i + 2] for i in range(len(argv))])
+
+
+if __name__ == "__main__":
+    unittest.main()

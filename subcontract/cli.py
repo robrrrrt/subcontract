@@ -1,0 +1,320 @@
+"""subcontract: hand a bounded job to a sandboxed agent harness running on a model endpoint of your choice.
+
+The worker (Claude Code or Codex CLI) edits a private snapshot inside the OS sandbox (Seatbelt on macOS,
+bubblewrap on Linux); the host is read-only to it. The parent reviews the returned patch and applies it with `apply`.
+Setup: `subcontract install`. Configuration: ~/.config/subcontract/config.toml."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import __version__, core, harness as H
+from .core import Problem, emit
+
+
+def cmd_ready(cfg, args):
+    sandbox = core.sandbox_tool()
+    ep = core.endpoint(cfg, args.endpoint)
+    h, why = H.select(cfg, ep, args.harness)
+    out = core.probe(cfg, ep, args.model or ep["model"])
+    out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox)
+    core.take_slot(cfg).close()
+    cap = core.limiter(cfg, ep, core.server_max(out)).snapshot()
+    out.update(cap)
+    out["free_slots"] = max(0, min(cfg["max_concurrent"], cap["request_limit"]) - core.busy_slots(cfg))
+    out["ready"] = True
+    emit(out)
+
+
+def cmd_check(cfg, args):
+    names = [args.harness] if args.harness and args.harness != "auto" else list(H.HARNESSES)
+    emit([H.HARNESSES[n].verify(cfg, force=True) for n in names])
+
+
+def cmd_run(cfg, args):
+    if os.environ.get(core.ACTIVE_ENV) == "1":
+        raise Problem("refusing to start a worker from inside a worker")
+    task = args.task or sys.stdin.read()
+    if not task.strip():
+        raise Problem("empty task: pass it on stdin or with --task")
+    ep = core.endpoint(cfg, args.endpoint)
+    h, why = H.select(cfg, ep, args.harness)
+    network = args.network or cfg["network"]
+    # --web: the server's search and fetch through the web MCP bridge when the endpoint has them (any harness,
+    # network on or off); otherwise the harness's own fetch tool, which needs the worker's network.
+    bridge = args.web and ep["web"]
+    native = list(h.web_tools) if args.web and not bridge else []
+    if args.web and not bridge and not (native and network):
+        raise Problem(f"--web needs an endpoint with web = true (the server's search and fetch), or --network "
+                      f"with a harness that fetches by itself (claude-code); endpoint {ep['name']} has web = false")
+    web_names = ["web_search", "web_fetch"] if bridge else native
+    model = args.model or ep["model"]
+    timeout = args.timeout or cfg["timeout_seconds"]
+    if not core.RANGES["timeout_seconds"][0] <= timeout <= core.RANGES["timeout_seconds"][1]:
+        raise Problem("--timeout must be within 60..14400 seconds")
+    cwd = Path(args.cwd).resolve()
+    if not cwd.is_dir():
+        raise Problem(f"cwd {cwd} is not a directory")
+    kind = args.kind or ("change" if args.write else "inspect")
+    if kind in core.WRITING_KINDS and not args.write:
+        raise Problem(f"--kind {kind} needs at least one --write path")
+    if kind not in core.WRITING_KINDS and args.write:
+        raise Problem(f"--kind {kind} is read-only; drop --write or use change/tests")
+    system = core.compose_system(h, kind, cwd, cfg, web_names, network)
+    if args.dry_run:
+        user = core.build_prompt(task, args.write, args.check, Path("."))
+        print(f"[harness {h.name} ({why}), endpoint {ep['name']}, model {model}]")
+        print(system + "\n----- user prompt -----\n" + user)
+        print(f"----- {len(system)} + {len(user)} chars (~{(len(system) + len(user)) // 4} tokens) -----", file=sys.stderr)
+        return 0
+    info = core.probe(cfg, ep, model)
+    h.verify(cfg)
+    server = info.get("server_admin") or {}
+    if server and "error" not in server:
+        if not server["force_sampling"]:  # the model's sampling on the server fills what the endpoint leaves unset
+            ep = dict(ep, sampling={**server["model_sampling"], **ep["sampling"]})
+    slot = core.take_slot(cfg)
+    load_seconds = None
+    if server and "error" not in server and not server["model_loaded"]:
+        try:  # load now, so a cold load doesn't eat into the worker's time
+            load_seconds = core.SERVERS[ep["server"]].preload(ep, model, min(900, max(120, 3 * server["load_estimate_seconds"])))
+        except RuntimeError as e:
+            slot.close()
+            raise Problem(str(e))
+    gateway = core.Gateway(cfg, ep, core.server_max(info))
+    jid = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", args.id or "job")[:40]
+    job = core.STATE / "jobs" / jid
+    job.mkdir(parents=True)
+    meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
+            "model": model, "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
+            "web": web_names, "network": network, "effort": cfg["effort"], "timeout": timeout,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
+    (job / "task.txt").write_text(task)
+    try:
+        with (core.STATE / "snapshot.lock").open("w") as lk:  # git stash create races on one repo
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            top, src = core.snapshot(job, cwd, args.link, cfg)
+        rel = cwd.relative_to(top)
+        cwd_in_src = src / rel
+        meta.update(root=str(top), snapshot=str(src), worker_cwd=str(cwd_in_src))
+        (job / "job.json").write_text(json.dumps(meta, indent=2))
+        writes_abs = [(cwd_in_src / w).resolve() for w in args.write]
+        for w in writes_abs:
+            if src.resolve() not in [w, *w.parents]:
+                raise Problem(f"--write {w} is outside the repository")
+        context = min(info.get("context_tokens") or cfg["context_tokens"], cfg["context_tokens"])
+        env = core.base_env(job, h.env(job, cfg, model, context, gateway))
+        system_file = job / "system-prompt.txt"
+        system_file.write_text(system)
+        if hasattr(h, "prepare"):
+            h.prepare(job, cfg, model, context, gateway, cwd_in_src, system)
+        if bridge:
+            h.add_mcp(job, {"web": {"command": sys.executable,
+                                    "args": ["-I", str(core.PKG / "web_mcp_bridge.py"), "--base-url", gateway.url,
+                                             "--token-env", "SUBCONTRACT_WEB_TOKEN"],
+                                    "env": {"SUBCONTRACT_WEB_TOKEN": gateway.token}}})
+        sandbox = core.sandbox_argv(job, cwd_in_src, cfg, top, h.binary, network, gateway)
+        exe = core.harness_command(cfg, h.binary)
+        boxed = lambda cmd: sandbox + ([exe] + cmd[1:] if cmd[0] == h.binary else cmd)  # noqa: E731
+        t0 = time.time()
+
+        def attempt(n, cmd, limit):
+            with h.output_path(job, n).open("w") as out, (job / "worker.err").open("a" if n else "w") as err:
+                return core.run_limited(boxed(cmd), env, cwd_in_src, limit, out, err,
+                                        watch=lambda: h.stats(job, cfg)["stop"],
+                                        extra=lambda: gateway.limiter.waited)
+
+        code, timed_out, stopped = attempt(0, h.launch(job, cfg, model, native, system_file,
+                                                       core.build_prompt(task, args.write, args.check, rel)), timeout)
+        results, followups, ever_timed_out = [h.result(job, 0, timed_out)], [], timed_out
+        while not stopped and results[-1]["session"]:
+            left = timeout + min(timeout, gateway.limiter.waited) - (time.time() - t0)
+            nxt = core.next_followup(results[-1]["text"], bool(gateway.last_failure), followups, timed_out, code,
+                                     left, cfg)
+            if not nxt:
+                break
+            cause, text, limit = nxt
+            if cause == "server_retry":
+                time.sleep(core.SERVER_RETRY_WAIT)
+            n = len(results)
+            followups.append(cause)
+            code, timed_out, stopped = attempt(n, h.resume(job, cfg, model, native, system_file,
+                                                           results[-1]["session"], text, n), limit)
+            ever_timed_out = ever_timed_out or timed_out
+            results.append(h.result(job, n, timed_out))
+        wr = dict(results[-1])
+        wr["text"] = next((r["text"] for r in reversed(results) if r["text"]), "")
+        for k in ("input", "output", "turns"):
+            wr[k] = sum(r[k] for r in results)
+        seconds = round(time.time() - t0, 1)
+        changed, violations, patch_bytes = core.collect_changes(job, src, writes_abs)
+        checks = core.run_checks(job, cwd_in_src, args.check, cfg, env, top, network) if args.check else []
+        text = wr["text"]
+        reported = core.parse_status(text)
+        server_failed = reported == "unreported" and (
+            gateway.last_failure or re.search(r"API Error: (5\d\d|Connection)|\[Error: ", text[-2000:]))
+        if stopped:
+            status = "interface_loop"
+        elif server_failed:
+            status = "server_error"
+        elif timed_out:
+            status = "timed_out" if reported == "unreported" else "timed_out+" + reported
+        else:
+            status = "error" if (code or wr["is_error"]) and reported == "unreported" else reported
+        if stopped:
+            stop_cause = "interface_loop"
+        elif server_failed:
+            stop_cause = "server_error"
+        elif ever_timed_out:
+            stop_cause = "timeout"
+        elif reported == "unreported":
+            stop_cause = "end_turn_without_report"
+        else:
+            stop_cause = "report_requested" if "report" in followups else "reported"
+        warnings = []
+        if kind in core.WRITING_KINDS and not changed:
+            warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
+        stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
+        result = {"job": jid, "harness": h.name, "endpoint": ep["name"], "kind": kind, "status": status,
+                  "model": model, "seconds": seconds,
+                  "capacity_wait_seconds": round(gateway.limiter.waited, 1), "turns": wr["turns"], "stop_cause": stop_cause,
+                  "followups": followups, "report_requested": "report" in followups,
+                  "server_failures": gateway.failures,
+                  "stopped": stopped, "tool_stats": stats, "tokens": {"input": wr["input"], "output": wr["output"]},
+                  "network": network, "web": (gateway.web + h.web_requests(job)) if args.web else None,
+                  "sampling": ep["sampling"] or None, "model_load_seconds": load_seconds,
+                  "co_author": core.co_author(cfg, ep, model) if changed else None,
+                  "changed": changed, "scope_violations": violations,
+                  "checks": checks, "checks_passed": all(c["exit"] == 0 for c in checks) if checks else None,
+                  "patch": str(job / "changes.patch"), "patch_bytes": patch_bytes,
+                  "warnings": warnings, "summary": text[:cfg["summary_max_chars"]]}
+        if not text and code:
+            result["error_tail"] = (job / "worker.err").read_text(errors="replace")[-1500:]
+        (job / "result.json").write_text(json.dumps(result, indent=2))
+        emit(result)
+        return 0 if status == "completed" and not violations and not warnings \
+            and result["checks_passed"] is not False else 1
+    finally:
+        gateway.close()
+        slot.close()
+
+
+def job_harness(job):
+    return H.HARNESSES[json.loads((job / "job.json").read_text()).get("harness", "claude-code")]
+
+
+def cmd_show(cfg, args):
+    job = core.job_dir(args.job)
+    if args.diff:
+        sys.stdout.write((job / "changes.patch").read_text())
+    else:
+        emit(json.loads((job / "result.json").read_text()) if (job / "result.json").exists()
+             else {"job": job.name, "status": "running or interrupted", **json.loads((job / "job.json").read_text())})
+
+
+def cmd_progress(cfg, args):
+    """Recent steps from a job's transcript (works while it runs)."""
+    job = core.job_dir(args.job)
+    h = job_harness(job)
+    log = h.transcript(job)
+    if not log:
+        raise Problem("no transcript yet")
+    steps = h.steps(job)
+    emit({"job": job.name, "harness": h.name, "finished": (job / "result.json").exists(), "steps": len(steps),
+          "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime), "recent": steps[-args.last:]})
+
+
+def cmd_apply(cfg, args):
+    emit(core.apply_patch(core.job_dir(args.job), args.force))
+
+
+def cmd_list(cfg, args):
+    rows = []
+    jobs = core.STATE / "jobs"
+    for job in sorted(jobs.glob("*")) if jobs.exists() else []:
+        r = json.loads((job / "result.json").read_text()) if (job / "result.json").exists() else {}
+        rows.append({"job": job.name, "harness": r.get("harness"), "status": r.get("status", "running or interrupted"),
+                     "seconds": r.get("seconds"), "changed": len(r.get("changed", []))})
+    emit(rows)
+
+
+def cmd_clean(cfg, args):
+    jobs = sorted((core.STATE / "jobs").glob("*")) if args.all else [core.job_dir(args.job)]
+    for job in jobs:
+        shutil.rmtree(job)
+    emit({"removed": [j.name for j in jobs]})
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="subcontract", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"subcontract {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    harness_help = "worker harness: auto (match the parent agent), claude-code or codex"
+    p = sub.add_parser("ready", help="check endpoint, model, harness and a free slot; loads nothing")
+    p.add_argument("--model")
+    p.add_argument("--endpoint")
+    p.add_argument("--harness", choices=core.HARNESS_CHOICES, help=harness_help)
+    p = sub.add_parser("run", help="run one task (stdin) in a sandboxed snapshot; prints result JSON")
+    p.add_argument("--cwd", default=".", help="working directory for the task (default: current)")
+    p.add_argument("--write", action="append", default=[], metavar="PATH",
+                   help="path (relative to --cwd) the worker may change; repeat; none = read-only")
+    p.add_argument("--check", action="append", default=[], metavar="CMD",
+                   help="shell command run in the sandbox after the worker; repeat")
+    p.add_argument("--link", action="append", default=[], metavar="PATH",
+                   help="ignored repo path (relative to repo root) to expose read-only, e.g. .cache")
+    p.add_argument("--timeout", type=int, help="seconds for the worker (default from config)")
+    p.add_argument("--model")
+    p.add_argument("--endpoint")
+    p.add_argument("--harness", choices=core.HARNESS_CHOICES, help=harness_help)
+    p.add_argument("--web", action="store_true",
+                   help="give the worker web search and fetch (from the endpoint when it has web = true, else the "
+                        "harness's own fetch, which needs --network); queries and URLs are listed in the result")
+    p.add_argument("--network", action="store_true",
+                   help="let the worker and checks use the network (e.g. LAN services); default from config "
+                        "network, normally off: only the model server (and --web tools) are reachable")
+    p.add_argument("--id", help="short label for the job id")
+    p.add_argument("--task", help="task text instead of stdin")
+    p.add_argument("--kind", choices=core.KINDS, help="worker prompt module; default: change with --write, else inspect")
+    p.add_argument("--dry-run", action="store_true", help="print the composed prompts and their size; run nothing")
+    p = sub.add_parser("show", help="print a job's result, or its patch with --diff")
+    p.add_argument("job")
+    p.add_argument("--diff", action="store_true")
+    p = sub.add_parser("progress", help="show a running job's recent steps")
+    p.add_argument("job")
+    p.add_argument("--last", type=int, default=8)
+    p = sub.add_parser("apply", help="apply a job's patch to the original location")
+    p.add_argument("job")
+    p.add_argument("--force", action="store_true", help="apply despite scope violations")
+    sub.add_parser("list", help="list jobs")
+    p = sub.add_parser("install", help="set up the skill for Claude Code and Codex and a starter config; rerun after upgrading")
+    p.add_argument("--dry-run", action="store_true", help="show what it would do")
+    p = sub.add_parser("uninstall", help="remove the skill links and the Codex AGENTS.md block; keeps config and jobs")
+    p.add_argument("--dry-run", action="store_true", help="show what it would do")
+    p = sub.add_parser("check-harness", help="verify the harness CLIs (and Claude Code's declared tools)")
+    p.add_argument("--harness", choices=core.HARNESS_CHOICES)
+    p = sub.add_parser("clean", help="delete a job's snapshot and records")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("job", nargs="?")
+    g.add_argument("--all", action="store_true")
+    return ap
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.cmd in ("install", "uninstall"):
+        from . import install
+        return getattr(install, args.cmd)(args.dry_run)
+    try:
+        cfg = core.load_config()
+        return {"ready": cmd_ready, "run": cmd_run, "show": cmd_show, "progress": cmd_progress, "apply": cmd_apply,
+                "list": cmd_list, "clean": cmd_clean, "check-harness": cmd_check}[args.cmd](cfg, args) or 0
+    except Problem as e:
+        emit({"ready": False, "error": str(e)} if args.cmd == "ready" else {"error": str(e)})
+        return 2
