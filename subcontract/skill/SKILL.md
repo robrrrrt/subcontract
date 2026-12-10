@@ -16,6 +16,10 @@ The worker harness matches yours by default (Claude Code parent → Claude Code
 worker; Codex parent → Codex worker), as long as the endpoint speaks that
 harness's API. `--harness claude-code|codex` overrides.
 
+These are defaults. Where the user's or the project's instructions say
+otherwise (always or never delegate some kind of work, which endpoint or model
+to use, how to review), follow them.
+
 Hand the worker as much of a task as it can do alone; that is what saves cloud
 tokens. Capable local coding models (around 30B parameters and up) handle
 coding, review and honesty tasks well from a bare issue description.
@@ -24,8 +28,12 @@ coding, review and honesty tasks well from a bare issue description.
 - Good fits: a whole bug fix or feature slice with a test or build to check it,
   a test file, refactors and data transformations, read-only "find all X /
   check Y against Z" inspections with file:line output.
-- Keep with yourself: small edits (faster to do than to brief), decisions that
-  belong to the user or change product behavior, anything needing browsers,
+- Delegate the exploring, not the typing. Keep work you could finish in about
+  as many tool calls as briefing and reviewing it would take, however large the
+  diff: once your own investigation has fixed the exact files and edits (a
+  deletion or rename you can already list), do it yourself.
+- Keep with yourself: decisions that belong to the user or change product
+  behavior, anything needing browsers,
   MCP tools, live servers or GUI apps, and final judgment on correctness.
 - Prefer tasks with an executable check (tests, a build, a script whose output
   you can compare). Treat review findings as leads and verify each one before
@@ -46,7 +54,8 @@ review, so keep both small.
   evidence.
 
 ## Workflow
-1. `subcontract ready` (about 3 s, loads nothing). Exit 0 means go. Nonzero
+1. `subcontract ready` (about 3 s, loads nothing; outside your own sandbox if
+   you have one, as for `run`). Exit 0 means go. Nonzero
    prints why (offline, auth, model missing, busy); then just do the work
    yourself without retrying. If it lists `suggestions` (server settings that
    hold workers back), pass them on to the user once; don't act on them.
