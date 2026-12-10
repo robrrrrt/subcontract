@@ -70,6 +70,12 @@ try it earlier, point the skill links (`~/.claude/skills/subcontract`,
 `~/.agents/skills/subcontract`) at your clone's `subcontract/skill` while you
 test, and back afterwards.
 
+**Trying a branch in your real work.** The best test is your own daily use.
+Point both `subcontract` and the skill links at your clone for a while (a
+small script that rewrites the wrapper and the two links makes this one
+command each way), work as usual, and switch back to the installed copy when
+you're done or something breaks.
+
 **Installing from your own clone instead.** If you want your agents to run
 your clone's `main` rather than a release, keep `main` in its own
 [git worktree](https://git-scm.com/docs/git-worktree) and install from that,
@@ -104,7 +110,10 @@ tells them before they try.
 ## Making a change
 
 - Keep each pull request to one problem or one coherent feature, with the
-  configuration and documentation it needs. Separate unrelated changes.
+  configuration and documentation it needs. A batch of related changes you
+  tested together in real use is fine as one pull request: commit each change
+  separately with its own message, and list them in the Summary. Unrelated
+  changes go in separate pull requests.
 - Follow [AGENTS.md](AGENTS.md): the core stays harness-neutral, every
   setting is documented in `subcontract/config.example.toml` and validated,
   and keys never enter the repository.
@@ -130,8 +139,10 @@ and must be able to explain every change in review.
 Then fill in **Summary** (what changed and why, with the linked issue) and
 **Validation** (what you ran, on which operating system, harness versions,
 model server and model), and tick the checklist. Keep unfinished work as a
-draft. The maintainer squash-merges pull requests once the checks pass and
-the review is done.
+draft. Pull requests are squash-merged: each becomes one commit on `main`,
+titled with the pull request's title, whose message lists the branch's commit
+messages. Merge `main` into your branch to catch up instead of rebasing a
+branch others may have fetched.
 
 For a suspected security problem, such as a way out of the sandbox, don't
 open a public issue: report it privately through GitHub's "Report a
