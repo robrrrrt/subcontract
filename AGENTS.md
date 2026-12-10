@@ -14,4 +14,7 @@ legacy-format support unless the maintainer asks. One current interface.
   harness adapter also need one real smoke job on that harness.
 - Keep README's "Limits and caveats" and SKILL.md's "Limits" current when
   behaviour changes.
-- Commit messages: plain summary and why. Push main to origin after committing.
+- Pull request descriptions follow `.github/pull_request_template.md`. Leave the
+  TL;DR empty for the human author: an agent never writes it (see CONTRIBUTING.md).
+- Work on a branch, never on main; the maintainer merges.
+- Commit messages: plain summary and why.

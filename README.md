@@ -71,9 +71,8 @@ then `subcontract install` again.
 **Remove:** `subcontract uninstall` (keeps your config and job folder), then
 `uv tool uninstall subcontract` (or `pipx uninstall subcontract`).
 
-**From a checkout** (for development): `git clone
-https://github.com/robrrrrt/subcontract && cd subcontract && uv tool install -e .`
-(or `pipx install -e .`), then `subcontract install`.
+**For development**, see [CONTRIBUTING.md](CONTRIBUTING.md): it shows how
+to work on a clone alongside the copy your agents use.
 
 ## Quick start
 
@@ -474,6 +473,11 @@ shell can use it. The instructions it needs are in one skill,
 ```sh
 python3 -m unittest discover -s tests
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing and pull requests.
+Planned work is tracked in the [issues](https://github.com/robrrrrt/subcontract/issues).
 
 ## License
 
