@@ -402,7 +402,8 @@ above the repo, and in-repo ones the harness doesn't read natively.
   transcript is watched for tool-interface loops.
 - **Codex:** `codex exec --json` with a per-job `CODEX_HOME`: a Responses
   provider pointed at the gateway, `model_reasoning_effort`,
-  apps/plugins/multi-agent and hosted web search off, project config
+  apps/plugins, subagents (`[agents] enabled = false` and
+  `multi_agent_v2 = false`), goals and hosted web search off, project config
   untrusted, and Codex's own sandbox off (subcontract's sandbox confines it).
 
 **Adding a harness.** Each harness is one adapter class in

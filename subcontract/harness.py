@@ -263,7 +263,11 @@ class Codex(Harness):
             lines.append("model_reasoning_effort = " + q(self.efforts.get(cfg["effort"], cfg["effort"])))
         if context:
             lines += [f"model_context_window = {context}", f"model_auto_compact_token_limit = {int(context * 0.8)}"]
-        lines += ["[features]", "apps = false", "plugins = false", "multi_agent = false", "goals = false",
+        # No subagents: each would be another request on the same server. [agents] enabled = false removes
+        # the multi_agent V1 tools (the [features] flag for them is deprecated since Codex 0.171); V2's
+        # collaboration tool ignores it and is turned off by its own feature flag.
+        lines += ["[features]", "apps = false", "plugins = false", "multi_agent_v2 = false", "goals = false",
+                  "[agents]", "enabled = false",
                   "[analytics]", "enabled = false",
                   "[model_providers.subcontract]", 'name = "subcontract"', 'wire_api = "responses"',
                   "base_url = " + q(gateway.url + "/v1"), 'env_key = "SUBCONTRACT_TOKEN"',

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import threading
 import unittest
 import urllib.request
@@ -171,6 +172,10 @@ class Codex(unittest.TestCase):
             self.assertIn('model_reasoning_effort = "xhigh"', text)
             self.assertIn('base_url = "http://127.0.0.1:9/v1"', text)
             self.assertIn("model_auto_compact_token_limit = 800", text)
+            conf = tomllib.loads(text)  # no subagents, in the form Codex 0.171+ expects (no deprecated flag)
+            self.assertEqual(conf["agents"], {"enabled": False})
+            self.assertFalse(conf["features"]["multi_agent_v2"])
+            self.assertNotIn("multi_agent", conf["features"])
             events = [{"type": "thread.started", "thread_id": "abc"},
                       {"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}},
                       {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}]
