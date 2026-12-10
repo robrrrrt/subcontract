@@ -114,15 +114,23 @@ tells them before they try.
   tested together in real use is fine as one pull request: commit each change
   separately with its own message, and list them in the Summary. Unrelated
   changes go in separate pull requests.
-- Follow [AGENTS.md](AGENTS.md): the core stays harness-neutral, every
-  setting is documented in `subcontract/config.example.toml` and validated,
-  and keys never enter the repository.
+- Before 1.0, breaking changes are allowed: keep one current interface, with
+  no migration or legacy-format support unless the maintainer asks for it.
+- The core (`subcontract/core.py`) stays harness-neutral. Anything specific
+  to one harness CLI (flags, config files, transcript format, tool names)
+  goes in its adapter in `subcontract/harness.py`.
+- Document every setting in `subcontract/config.example.toml` (default,
+  valid range, effect) and validate it in `core.validate`.
+- Never commit API keys, private hostnames or private project content. Keys
+  live only in the user's config file or the environment.
 - For a bug fix, add a test that fails before the fix and passes after it.
 - Run the unit tests. A change to a harness adapter, the sandbox or the
   gateway also needs one real job on the affected harness and platform; say
   in the pull request which one you ran and what you couldn't test.
 - Update the README (and `SKILL.md` if agents need to know) for user-facing
-  changes, and keep "Limits and caveats" current.
+  changes, and keep the README's "Limits and caveats" and `SKILL.md`'s
+  "Limits" current.
+- Write commit messages as a plain summary and the reason for the change.
 - Code is Apache-2.0. Keep third-party license notices when you adapt code.
 
 ## Pull requests
