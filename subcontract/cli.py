@@ -295,7 +295,7 @@ def parser():
     sub.add_parser("list", help="list jobs")
     p = sub.add_parser("install", help="set up the skill for Claude Code and Codex and a starter config; rerun after upgrading")
     p.add_argument("--dry-run", action="store_true", help="show what it would do")
-    p = sub.add_parser("uninstall", help="remove the skill links and the Codex AGENTS.md block; keeps config and jobs")
+    p = sub.add_parser("uninstall", help="remove the skill links; keeps config and jobs")
     p.add_argument("--dry-run", action="store_true", help="show what it would do")
     p = sub.add_parser("check-harness", help="verify the harness CLIs (and Claude Code's declared tools)")
     p.add_argument("--harness", choices=core.HARNESS_CHOICES)

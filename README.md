@@ -46,9 +46,8 @@ bubblewrap`, `sudo dnf install bubblewrap`); macOS has its sandbox built in.
    ```
 
    This links the skill into `~/.claude/skills/subcontract` (Claude Code) and
-   `~/.agents/skills/subcontract` (Codex), adds a short
-   `<!-- subcontract:begin/end -->` block to `~/.codex/AGENTS.md` (if Codex is
-   installed) telling Codex when to use the skill, and creates
+   `~/.agents/skills/subcontract` (Codex), where each agent finds it and sees
+   when to use it, and creates
    `~/.config/subcontract/config.toml` from the
    [example](subcontract/config.example.toml) with mode 600. `--dry-run` shows
    what it would do; rerunning it is safe.
@@ -419,8 +418,11 @@ shell can use it. The instructions it needs are in one skill,
 [SKILL.md](subcontract/skill/SKILL.md).
 
 - **Claude Code and Codex** are set up by `subcontract install` (the skill in
-  `~/.claude/skills` and `~/.agents/skills`, plus the `~/.codex/AGENTS.md`
-  block), and `harness = "auto"` gives each a worker of its own kind.
+  `~/.claude/skills` and `~/.agents/skills`), and `harness = "auto"` gives each a worker of its own kind.
+- **Your own rules win.** The skill's advice on when to delegate is a
+  default. To always or never delegate some kind of work, in general or in
+  one project, say so in your own instruction files (for example
+  `~/.codex/AGENTS.md`, `CLAUDE.md` or a project's `AGENTS.md`).
 - **Other agents:** point their instruction file (for example `AGENTS.md` or
   the agent's rules file) at `SKILL.md`; some agents read `~/.agents/skills`
   themselves. The worker is `fallback_harness`. An agent that sandboxes its
