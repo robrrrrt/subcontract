@@ -1,0 +1,138 @@
+# Contributing to subcontract
+
+Bug fixes, new worker harnesses, model server support, sandbox improvements
+and documentation are welcome.
+
+## Issues and ideas
+
+- Report bugs as issues. Include your subcontract version
+  (`subcontract --version`), operating system, harness versions
+  (`claude --version`, `codex --version`), model server and model, the
+  command you ran, and the job's `result.json` or `worker.err` (remove keys
+  and private paths first).
+- Check the open issues and the milestones first; planned work is tracked
+  there.
+- Open an issue before starting a large change (a new subsystem, a new
+  dependency, or a change to default behavior), so the approach can be agreed
+  before you put in the work.
+
+## Setting up: everyday use, development and testing on one computer
+
+Many contributors also use subcontract every day, and their agents depend on
+it. Keep the copy you work on apart from the copy your agents run, so a
+half-finished branch never breaks delegation.
+
+**Everyday use.** Install a release as the README describes
+(`uv tool install git+https://github.com/robrrrrt/subcontract`, then
+`subcontract install`). Your agents and the skill use this copy, and
+`uv tool upgrade subcontract` updates it.
+
+**Development.** Fork the repository, clone your fork, and always work on a
+branch:
+
+```sh
+git clone https://github.com/<you>/subcontract && cd subcontract
+git switch -c fix/describe-the-change
+```
+
+Run the clone through a second command, so `subcontract` stays the installed
+copy. For example, save this as `~/.local/bin/subcontract-dev` and make it
+executable:
+
+```sh
+#!/bin/sh
+PYTHONPATH=/path/to/your/clone exec python3 -m subcontract "$@"
+```
+
+subcontract has no dependencies outside the Python standard library, so no
+virtual environment is needed.
+
+**Testing.** Run the unit tests from the clone:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+For real jobs, `subcontract-dev` uses the same config and job folder as your
+installed copy. To keep test jobs, and the request limit they teach, apart
+from your real ones, point it at a scratch config (a copy of yours, mode
+600) and state folder:
+
+```sh
+install -m 600 ~/.config/subcontract/config.toml ~/.config/subcontract/dev.toml
+export SUBCONTRACT_CONFIG=~/.config/subcontract/dev.toml
+export SUBCONTRACT_STATE=~/.local/state/subcontract-dev
+subcontract-dev ready
+```
+
+A changed `SKILL.md` reaches your agents only through the installed copy. To
+try it earlier, point the skill links (`~/.claude/skills/subcontract`,
+`~/.agents/skills/subcontract`) at your clone's `subcontract/skill` while you
+test, and back afterwards.
+
+**Installing from your own clone instead.** If you want your agents to run
+your clone's `main` rather than a release, keep `main` in its own
+[git worktree](https://git-scm.com/docs/git-worktree) and install from that,
+so switching branches in your working clone doesn't change what they run:
+
+```sh
+git worktree add ../subcontract-main main
+```
+
+Then make `subcontract` run `../subcontract-main` (a wrapper like the one
+above) and link the skill from there. Update it with `git pull` in that
+worktree.
+
+**Keeping agents off `main` (optional).** If coding agents work in your
+clone, a local git hook stops them committing on `main` or on a detached
+HEAD. Git never pushes hooks. Save this as `.git/hooks/pre-commit` and make it
+executable:
+
+```sh
+#!/bin/sh
+branch=$(git symbolic-ref --quiet --short HEAD)
+if [ -z "$branch" ] || [ "$branch" = main ]; then
+    echo "pre-commit: commit on a branch, not on main: git switch -c <name>" >&2
+    exit 1
+fi
+```
+
+Agents read the hook's message and create a branch. A note in a local
+instruction file that git ignores, such as `CLAUDE.local.md` for Claude Code,
+tells them before they try.
+
+## Making a change
+
+- Keep each pull request to one problem or one coherent feature, with the
+  configuration and documentation it needs. Separate unrelated changes.
+- Follow [AGENTS.md](AGENTS.md): the core stays harness-neutral, every
+  setting is documented in `subcontract/config.example.toml` and validated,
+  and keys never enter the repository.
+- For a bug fix, add a test that fails before the fix and passes after it.
+- Run the unit tests. A change to a harness adapter, the sandbox or the
+  gateway also needs one real job on the affected harness and platform; say
+  in the pull request which one you ran and what you couldn't test.
+- Update the README (and `SKILL.md` if agents need to know) for user-facing
+  changes, and keep "Limits and caveats" current.
+- Code is Apache-2.0. Keep third-party license notices when you adapt code.
+
+## Pull requests
+
+The pull request template asks for three sections and a checklist.
+
+**TL;DR: write it yourself.** Start the description with a paragraph of up to
+four sentences, in your own words and in any language: what the change does
+and why you did it this way. No AI may write, suggest or edit it; an AI may
+only translate your text into English, sentence for sentence. Everything else
+in the pull request may be AI-assisted, but you are responsible for all of it
+and must be able to explain every change in review.
+
+Then fill in **Summary** (what changed and why, with the linked issue) and
+**Validation** (what you ran, on which operating system, harness versions,
+model server and model), and tick the checklist. Keep unfinished work as a
+draft. The maintainer squash-merges pull requests once the checks pass and
+the review is done.
+
+For a suspected security problem, such as a way out of the sandbox, don't
+open a public issue: report it privately through GitHub's "Report a
+vulnerability" on the repository's Security tab.
