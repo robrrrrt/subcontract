@@ -1,5 +1,6 @@
 """Worker harness adapters. Each knows how to launch its agent CLI headless against the job gateway,
 resume it for a report, and read its transcript. Everything else lives in core."""
+import datetime
 import json
 import os
 import subprocess
@@ -119,18 +120,45 @@ class ClaudeCode(Harness):
         return job / ("worker.json" if attempt == 0 else f"attempt-{attempt}.json")
 
     def result(self, job, attempt, timed_out):
+        out = self.output_path(job, attempt)
         try:
-            wr = json.loads(self.output_path(job, attempt).read_text() or "{}")
+            wr = json.loads(out.read_text() or "{}")
         except (OSError, json.JSONDecodeError):
             wr = {}
-        if timed_out and not wr.get("session_id"):  # salvage: the session transcript survives the kill
+        if not wr.get("session_id"):
+            # Killed at the time limit, or exited without writing its result: the session transcript survives,
+            # and gives the session to resume and this attempt's turns and usage (entries since it started).
             log = self.transcript(job)
-            wr["session_id"] = log.stem if log else None
+            since = out.stat().st_mtime if out.exists() else 0  # an empty output file keeps its start time
+            turns, usage = self.transcript_usage(log, since)
+            return {"text": "", "session": log.stem if log else None, "is_error": False, "turns": turns,
+                    **usage, "exited": not timed_out}
         usage = wr.get("usage") or {}
         return {"text": wr.get("result") or "", "session": wr.get("session_id"), "is_error": bool(wr.get("is_error")),
                 "turns": wr.get("num_turns") or 0,
                 "input": usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
-                + usage.get("cache_creation_input_tokens", 0), "output": usage.get("output_tokens") or 0}
+                + usage.get("cache_creation_input_tokens", 0), "output": usage.get("output_tokens") or 0,
+                "exited": False}
+
+    @staticmethod
+    def transcript_usage(log, since):
+        """Model turns and token usage in a session transcript from `since` (epoch seconds) on. Entries repeat
+        per content block, so each message id counts once."""
+        seen = {}
+        for d in jsonl(log):
+            m = d.get("message") or {}
+            if d.get("type") != "assistant" or not m.get("id") or m["id"] in seen:
+                continue
+            try:
+                at = datetime.datetime.fromisoformat(d.get("timestamp", "").replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if at >= since:
+                seen[m["id"]] = m.get("usage") or {}
+        return len(seen), {
+            "input": sum(u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                         + u.get("cache_creation_input_tokens", 0) for u in seen.values()),
+            "output": sum(u.get("output_tokens", 0) for u in seen.values())}
 
     def transcript(self, job):
         logs = sorted((job / "home/claude/projects").glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime)
@@ -318,7 +346,7 @@ class Codex(Harness):
 
     def result(self, job, attempt, timed_out):
         """This attempt's text, usage and turns; the session id comes from the first attempt."""
-        session, usage_in, usage_out, turns, error = None, 0, 0, 0, None
+        session, usage_in, usage_out, turns, error, ended = None, 0, 0, 0, None, False
         for n in range(attempt + 1):
             for e in jsonl(self.output_path(job, n)):
                 t = e.get("type")
@@ -328,17 +356,20 @@ class Codex(Harness):
                     continue
                 elif t == "turn.completed":
                     turns += 1
+                    ended = True
                     u = e.get("usage") or {}
                     usage_in += u.get("input_tokens", 0)
                     usage_out += u.get("output_tokens", 0)
                 elif t in ("turn.failed", "error") and n == attempt:
                     error = str(e.get("error") or e.get("message") or e)[:500]
+                    ended = True
         msg = job / f"last-message-{attempt}.txt"
         text = msg.read_text(errors="replace") if msg.exists() else ""
         if not text and error:
             text = "API Error: " + error
+        # no final turn event: Codex exited (or was killed) mid-turn
         return {"text": text, "session": session, "is_error": bool(error and not text), "turns": turns,
-                "input": usage_in, "output": usage_out}
+                "input": usage_in, "output": usage_out, "exited": not ended and not timed_out}
 
     def items(self, job):
         n = 0

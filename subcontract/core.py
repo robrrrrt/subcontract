@@ -37,7 +37,7 @@ DEFAULTS = {
     "timeout_seconds": 1800, "check_timeout_seconds": 900, "max_concurrent": 8, "context_tokens": 131072,
     "ready_timeout_seconds": 3, "max_queue": 2, "max_requests": 0, "capacity_probe_seconds": 300, "snapshot_max_mb": 500, "summary_max_chars": 6000,
     "writable_paths": [], "instructions_max_chars": 8000, "report_grace_seconds": 600,
-    "interface_stop_identical": 3, "interface_stop_consecutive": 5, "continue_nudges": 1, "server_retries": 2,
+    "interface_stop_identical": 3, "interface_stop_consecutive": 5, "continue_nudges": 1, "server_retries": 2, "harness_retries": 1,
     "first_token_timeout_seconds": 1200, "idle_timeout_seconds": 300,
     "effort": "high", "network": False, "co_author_email": "",
     "hide_paths": ["~/.ssh", "~/.gnupg", "~/.aws", "~/.config", "~/.codex", "~/.claude", "~/.claude.json",
@@ -48,7 +48,7 @@ RANGES = {"timeout_seconds": (60, 14400), "check_timeout_seconds": (10, 7200), "
           "max_requests": (0, 64), "capacity_probe_seconds": (60, 7200),
           "snapshot_max_mb": (1, 20000), "summary_max_chars": (500, 100000), "report_grace_seconds": (0, 1800),
           "interface_stop_identical": (0, 100), "interface_stop_consecutive": (0, 100),
-          "continue_nudges": (0, 3), "server_retries": (0, 5),
+          "continue_nudges": (0, 3), "server_retries": (0, 5), "harness_retries": (0, 3),
           "first_token_timeout_seconds": (60, 7200), "idle_timeout_seconds": (30, 3600),
           "instructions_max_chars": (0, 200000)}
 # Model servers with an adapter for their own admin API (server_admin = true). An adapter module provides
@@ -248,6 +248,8 @@ CONTINUE = (FROM_TOOL + "Your turn ended before the task was finished and withou
             "line.")
 SERVER_RETRY = (FROM_TOOL + "The model server failed while producing your last reply, so that reply was cut off "
                 "and is lost. Nothing is wrong with your work. Continue the task from where you were.")
+HARNESS_RETRY = (FROM_TOOL + "The program running you stopped unexpectedly before your turn ended, so your last "
+                 "reply may be lost. Nothing is wrong with your work. Continue the task from where you were.")
 SERVER_RETRY_WAIT = 15   # seconds before resuming after a server failure, so the server can free memory
 NET_ON = ("Network access is allowed where the task needs it, such as services on the local network that the task "
           "names. Never send project code, file contents, internal names or credentials to outside services.")
@@ -335,12 +337,15 @@ def build_prompt(task, writes, checks, rel):
     return "\n".join(lines)
 
 
-def next_followup(text, server_failed, followups, timed_out, code, left, cfg):
+def next_followup(text, server_failed, followups, timed_out, code, left, cfg, exited=False):
     """What to send the worker after an attempt ends: (cause, message, seconds) or None to finish.
-    A reply the server cut off is retried; a turn that ended early without the report is told to continue;
-    only after the time limit, or once continuing is used up, is the report requested, and only once."""
+    A reply the server cut off is retried, and so is a harness that exited mid-turn without its result;
+    a turn that ended early without the report is told to continue; only after the time limit, or once
+    continuing is used up, is the report requested, and only once."""
     if server_failed and followups.count("server_retry") < cfg["server_retries"] and not timed_out and left > 60:
         return "server_retry", SERVER_RETRY, left
+    if exited and followups.count("harness_retry") < cfg["harness_retries"] and not timed_out and left > 60:
+        return "harness_retry", HARNESS_RETRY, left
     if parse_status(text) != "unreported" or "report" in followups:
         return None
     if timed_out:
@@ -350,6 +355,15 @@ def next_followup(text, server_failed, followups, timed_out, code, left, cfg):
     if followups.count("continue") < cfg["continue_nudges"] and left > 120:
         return "continue", CONTINUE, left
     return ("report", FINISH, min(left, 600)) if left > 30 else None
+
+
+def summarize(text, cap, report):
+    """Write the worker's full report to `report` and return it for the result, cut to `cap` characters with
+    a note saying where the rest is."""
+    report.write_text(text)
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"\n[truncated at {cap} of {len(text)} characters; full report: {report}]"
 
 
 STATUS_LINE = re.compile(r"^[ \t>#*_-]*STATUS:[ \t*_]*(completed|partial|blocked|failed)\b(?![ \t*_]*\|)",
