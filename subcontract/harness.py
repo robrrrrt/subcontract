@@ -21,6 +21,12 @@ def jsonl(path):
             continue
 
 
+
+def stream_ms(cfg):
+    """A harness stream timer that may cover both the wait for the first token and silence mid-reply: a minute
+    past the longer of the gateway's two timeouts, so the gateway cuts a silent reply first and records why."""
+    return (max(cfg["first_token_timeout_seconds"], cfg["idle_timeout_seconds"]) + 60) * 1000
+
 class Harness:
     name = ""
     api = ""             # endpoint API style it needs: "anthropic" or "responses"
@@ -88,9 +94,11 @@ class ClaudeCode(Harness):
                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
                "API_TIMEOUT_MS": str(cfg["timeout_seconds"] * 1000), "CLAUDE_CONFIG_DIR": str(home / "claude"),
                # the gateway detects a silent server (first_token_timeout_seconds, idle_timeout_seconds) and
-               # records why; Claude Code's own stream timers wait a minute longer so the gateway acts first
+               # records why; Claude Code's own stream timers wait a minute longer so the gateway acts first.
+               # Its idle timer may already run before the first token (a server can send message_start or
+               # pings first, then read a long prompt), so it outlasts the longer of the gateway's two.
                "CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS": str((cfg["first_token_timeout_seconds"] + 60) * 1000),
-               "CLAUDE_STREAM_IDLE_TIMEOUT_MS": str((cfg["idle_timeout_seconds"] + 60) * 1000),
+               "CLAUDE_STREAM_IDLE_TIMEOUT_MS": str(stream_ms(cfg)),
                # its Bash tool otherwise works in /tmp/claude-<uid>, which the macOS sandbox doesn't let it write
                "CLAUDE_CODE_TMPDIR": str(home / "tmp")}
         if context:
@@ -272,8 +280,9 @@ class Codex(Harness):
                   "[model_providers.subcontract]", 'name = "subcontract"', 'wire_api = "responses"',
                   "base_url = " + q(gateway.url + "/v1"), 'env_key = "SUBCONTRACT_TOKEN"',
                   "requires_openai_auth = false", "supports_websockets = false", "request_max_retries = 2",
-                  "stream_max_retries = 2", # Codex's one idle timer also covers the wait for the first token; the gateway's act first
-                  f"stream_idle_timeout_ms = {(cfg['first_token_timeout_seconds'] + 60) * 1000}",
+                  "stream_max_retries = 2", # Codex's one idle timer covers both the wait for the first token and silence mid-reply, so it
+                  # outlasts the longer of the gateway's two: the gateway acts first and records why
+                  f"stream_idle_timeout_ms = {stream_ms(cfg)}",
                   # untrusted: project .codex config in the snapshot is not imported; AGENTS.md still loads
                   "[projects." + q(str(cwd)) + "]", 'trust_level = "untrusted"']
         return "\n".join(lines) + "\n"

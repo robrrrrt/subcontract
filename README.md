@@ -343,8 +343,9 @@ reply has begun. The gateway then cuts the reply, and the job resumes through
 new request first checks that the server answers its model list; if it
 doesn't, the request fails at once. `progress JOB` shows recent failures
 (`server_failures`) and whether the server is failing now (`server_failing`).
-The harnesses' own stream timers are set a minute longer, so the gateway acts
-first.
+The harnesses' own stream timers are set a minute longer: their idle timers
+outlast the longer of the two timeouts, since they may already run before the
+first token. The gateway thus acts first and records why.
 
 ### Web MCP bridge
 
