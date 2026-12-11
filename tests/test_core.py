@@ -177,6 +177,14 @@ class Codex(unittest.TestCase):
             self.assertEqual(conf["agents"], {"enabled": False})
             self.assertFalse(conf["features"]["multi_agent_v2"])
             self.assertNotIn("multi_agent", conf["features"])
+            # both harnesses' idle timers outlast whichever gateway timeout is longer
+            for first, idle, want in ((1200, 300, 1260), (60, 300, 360)):
+                c = dict(cfg, first_token_timeout_seconds=first, idle_timeout_seconds=idle)
+                conf = tomllib.loads(H.Codex().config_toml(job, c, "m", 1000, Gw, Path("/x")))
+                self.assertEqual(conf["model_providers"]["subcontract"]["stream_idle_timeout_ms"], want * 1000)
+                env = H.ClaudeCode().env(job, c, "m", 1000, Gw)
+                self.assertEqual(env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"], str(want * 1000))
+                self.assertEqual(env["CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS"], str((first + 60) * 1000))
             events = [{"type": "thread.started", "thread_id": "abc"},
                       {"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}},
                       {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}]
