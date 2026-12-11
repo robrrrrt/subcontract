@@ -205,7 +205,8 @@ def cmd_run(cfg, args):
                   "changed": changed, "scope_violations": violations,
                   "checks": checks, "checks_passed": all(c["exit"] == 0 for c in checks) if checks else None,
                   "patch": str(job / "changes.patch"), "patch_bytes": patch_bytes,
-                  "warnings": warnings, "summary": text[:cfg["summary_max_chars"]]}
+                  "warnings": warnings, "report": str(job / "report.md"),
+                  "summary": core.summarize(text, cfg["summary_max_chars"], job / "report.md")}
         if not text and code:
             result["error_tail"] = (job / "worker.err").read_text(errors="replace")[-1500:]
         (job / "result.json").write_text(json.dumps(result, indent=2))

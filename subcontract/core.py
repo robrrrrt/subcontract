@@ -357,6 +357,15 @@ def next_followup(text, server_failed, followups, timed_out, code, left, cfg, ex
     return ("report", FINISH, min(left, 600)) if left > 30 else None
 
 
+def summarize(text, cap, report):
+    """Write the worker's full report to `report` and return it for the result, cut to `cap` characters with
+    a note saying where the rest is."""
+    report.write_text(text)
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"\n[truncated at {cap} of {len(text)} characters; full report: {report}]"
+
+
 STATUS_LINE = re.compile(r"^[ \t>#*_-]*STATUS:[ \t*_]*(completed|partial|blocked|failed)\b(?![ \t*_]*\|)",
                          re.I | re.M)
 

@@ -222,6 +222,18 @@ class HarnessExitWithoutResult(unittest.TestCase):
             self.assertFalse(cx.result(job, 0, True)["exited"])
 
 
+class Summary(unittest.TestCase):
+    def test_long_report_is_cut_with_a_pointer_and_kept_in_full(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "report.md"
+            self.assertEqual(core.summarize("short", 500, report), "short")
+            text = "STATUS: completed\n" + "x" * 1000
+            s = core.summarize(text, 500, report)
+            self.assertTrue(s.startswith(text[:500]))
+            self.assertIn(f"truncated at 500 of {len(text)} characters; full report: {report}", s)
+            self.assertEqual(report.read_text(), text)
+
+
 class Status(unittest.TestCase):
     def test_only_real_status_lines(self):
         cases = {

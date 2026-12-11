@@ -90,7 +90,8 @@ review, so keep both small.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
    unreported/timed_out/server_error/harness_exit/interface_loop/error),
    `stop_cause`,
-   `warnings`, `harness`, `summary`, `changed`, `scope_violations`, `checks`,
+   `warnings`, `harness`, `summary` (a long report is cut with a note: read
+   the full one at `report`), `changed`, `scope_violations`, `checks`,
    `patch`. Review the diff: `subcontract show JOB --diff`. A `no_changes`
    warning means a change job wrote nothing: its passing checks prove
    nothing. `server_error` means the model server kept failing (often out of

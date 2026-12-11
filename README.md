@@ -86,7 +86,9 @@ subcontract apply JOB                               # apply it to your checkout
 subcontract clean JOB
 ```
 
-`run` prints the result as JSON: `status`, `summary` (the worker's report),
+`run` prints the result as JSON: `status`, `summary` (the worker's report,
+cut at `summary_max_chars` with a note; the full text is in `report`, the
+job's `report.md`),
 `stop_cause`, `changed` files, `scope_violations`, `checks`, `warnings`, the
 `patch` path and `co_author`. `subcontract --help` lists every command and
 option.
