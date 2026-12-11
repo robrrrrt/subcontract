@@ -1,6 +1,8 @@
 """Server failures mid-reply, follow-up messages to the worker, and reading the worker's status."""
+import datetime
 import http.server
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -154,8 +156,14 @@ class Followups(unittest.TestCase):
         self.assertIsNone(self.nxt(code=1))
         self.assertIsNone(self.nxt(done=["continue"], left=10))
 
+    def test_harness_exit_is_resumed_once(self):
+        r = lambda done: core.next_followup("", False, done, False, 1, 3000, self.cfg, exited=True)
+        self.assertEqual(r([])[0], "harness_retry")
+        self.assertIsNone(r(["harness_retry"]))  # a second exit, with its non-zero code, ends the job
+        self.assertEqual(core.next_followup("", False, [], True, None, 3000, self.cfg, exited=True)[0], "report")
+
     def test_messages_say_who_sends_them(self):
-        for text in (core.FINISH, core.CONTINUE, core.SERVER_RETRY):
+        for text in (core.FINISH, core.CONTINUE, core.SERVER_RETRY, core.HARNESS_RETRY):
             self.assertIn("not from the user", text)
 
 
@@ -175,6 +183,43 @@ class CodexAttempts(unittest.TestCase):
             self.assertEqual((first["input"], first["text"]), (10, "hello"))
             self.assertEqual((second["session"], second["input"], second["text"]), ("abc", 30, "STATUS: completed"))
             self.assertEqual(cx.steps(job), ["exec: ls"])
+
+
+class HarnessExitWithoutResult(unittest.TestCase):
+    """Claude Code exited mid-turn and its result file is empty (issue #12): the session and this attempt's
+    turns and tokens come from the transcript."""
+
+    def test_claude_code_salvages_from_transcript(self):
+        with tempfile.TemporaryDirectory() as d:
+            job, cc = Path(d), H.ClaudeCode()
+            log = job / "home/claude/projects/p/3ef05e2d.jsonl"
+            log.parent.mkdir(parents=True)
+            entry = lambda t, mid, out, block: json.dumps({"type": "assistant", "timestamp": t, "message": {
+                "id": mid, "usage": {"input_tokens": 5, "cache_read_input_tokens": 100, "output_tokens": out},
+                "content": [{"type": block}]}})
+            log.write_text("\n".join([
+                entry("2026-12-11T03:00:00.000Z", "old", 50, "text"),    # an earlier attempt
+                entry("2026-12-11T03:35:52.152Z", "m1", 7, "thinking"),
+                entry("2026-12-11T03:35:52.158Z", "m1", 7, "tool_use"),  # same message, next block
+                entry("2026-12-11T03:36:04.488Z", "m2", 9, "tool_use"),
+                json.dumps({"type": "api-request", "timestamp": "2026-12-11T03:38:04.598Z"})]))
+            out = cc.output_path(job, 0)
+            out.write_text("")
+            start = datetime.datetime(2026, 12, 11, 3, 30, tzinfo=datetime.timezone.utc).timestamp()
+            os.utime(out, (start, start))
+            r = cc.result(job, 0, False)
+            self.assertEqual((r["session"], r["turns"], r["input"], r["output"], r["exited"]),
+                             ("3ef05e2d", 2, 210, 16, True))
+            self.assertFalse(cc.result(job, 0, True)["exited"])  # killed at the time limit: not an exit
+            out.write_text(json.dumps({"session_id": "s", "result": "STATUS: completed", "num_turns": 3}))
+            self.assertFalse(cc.result(job, 0, False)["exited"])
+
+    def test_codex_without_a_final_turn_event(self):
+        with tempfile.TemporaryDirectory() as d:
+            job, cx = Path(d), H.Codex()
+            cx.output_path(job, 0).write_text(json.dumps({"type": "thread.started", "thread_id": "abc"}))
+            self.assertTrue(cx.result(job, 0, False)["exited"])
+            self.assertFalse(cx.result(job, 0, True)["exited"])
 
 
 class Status(unittest.TestCase):

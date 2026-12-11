@@ -24,6 +24,7 @@ instructions_max_chars = 8000 # cap on project instruction text the helper inlin
 report_grace_seconds = 600    # after a timeout, time for one resumed turn asking for the report, 0..1800; 0 = off
 continue_nudges = 1           # a turn that ends early without the report is resumed with "continue" this often, 0..3
 server_retries = 2            # a reply the model server failed or cut off is resumed this often, 0..5
+harness_retries = 1           # a harness that exits mid-turn without its result is resumed this often, 0..3
 first_token_timeout_seconds = 1200  # a model reply with no first token after this long (load + prompt) counts
                               # as a server failure, 60..7200
 idle_timeout_seconds = 300    # a reply that has begun and then sends nothing for this long counts as a server

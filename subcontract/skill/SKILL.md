@@ -88,12 +88,16 @@ review, so keep both small.
    - `--endpoint`, `--model`, `--harness` override the config.
    - `--dry-run` prints the composed prompts and their size without running.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
-   unreported/timed_out/server_error/interface_loop/error), `stop_cause`,
+   unreported/timed_out/server_error/harness_exit/interface_loop/error),
+   `stop_cause`,
    `warnings`, `harness`, `summary`, `changed`, `scope_violations`, `checks`,
    `patch`. Review the diff: `subcontract show JOB --diff`. A `no_changes`
    warning means a change job wrote nothing: its passing checks prove
    nothing. `server_error` means the model server kept failing (often out of
-   memory with parallel jobs): rerun with fewer jobs at once.
+   memory with parallel jobs): rerun with fewer jobs at once. `harness_exit`
+   means the worker program kept quitting mid-turn (`harness_exits` has the
+   exit codes): keep the job and report it; any changes so far are in the
+   patch.
 4. If it's good: `subcontract apply JOB`, then run the project's own checks in
    your checkout. If it's close, apply and fix it yourself; if it's wrong,
    discard it. Don't resubmit the same brief hoping for better luck; sharpen
