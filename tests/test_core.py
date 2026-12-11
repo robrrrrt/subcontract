@@ -4,8 +4,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from pathlib import Path
 
@@ -171,6 +173,10 @@ class Codex(unittest.TestCase):
             self.assertIn('model_reasoning_effort = "xhigh"', text)
             self.assertIn('base_url = "http://127.0.0.1:9/v1"', text)
             self.assertIn("model_auto_compact_token_limit = 800", text)
+            conf = tomllib.loads(text)  # no subagents, in the form Codex 0.171+ expects (no deprecated flag)
+            self.assertEqual(conf["agents"], {"enabled": False})
+            self.assertFalse(conf["features"]["multi_agent_v2"])
+            self.assertNotIn("multi_agent", conf["features"])
             events = [{"type": "thread.started", "thread_id": "abc"},
                       {"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}},
                       {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}]
@@ -217,13 +223,17 @@ class SnapshotAndApply(unittest.TestCase):
 
 class Sandbox(unittest.TestCase):
     def test_hidden_paths(self):
+        """The bubblewrap form, on any platform; test_sandbox.Seatbelt covers the macOS profile."""
         with tempfile.TemporaryDirectory() as d:
             secret_dir = Path(d) / "secret"
             secret_dir.mkdir()
             (secret_dir / "key").write_text("x")
             secret_file = Path(d) / "token"
             secret_file.write_text("y")
-            argv = core.sandbox_argv(Path(d) / "job", Path(d), config(hide_paths=[str(secret_dir), str(secret_file)]))
+            real_which = core.shutil.which
+            with mock.patch.object(core.sys, "platform", "linux"), \
+                    mock.patch.object(core.shutil, "which", lambda n: "/usr/bin/bwrap" if n == "bwrap" else real_which(n)):
+                argv = core.sandbox_argv(Path(d) / "job", Path(d), config(hide_paths=[str(secret_dir), str(secret_file)]))
             self.assertIn(["--tmpfs", str(secret_dir)], [argv[i:i + 2] for i in range(len(argv))])
             self.assertIn(["/dev/null", str(secret_file)], [argv[i:i + 2] for i in range(len(argv))])
 

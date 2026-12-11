@@ -123,8 +123,9 @@ exact model. [Config file](#config-file) says how to change it.
 5. **Report.** The worker ends with a `STATUS:` report. If it doesn't,
    subcontract resumes its session with a message marked as coming from the
    tool, not the user (`followups` lists them):
-   - the server failed mid-reply (an error, or a stream cut off, e.g. out of
-     memory): wait 15 s and continue (`server_retries`, default 2);
+   - the server failed mid-reply (an error, a stream cut off, e.g. out of
+     memory, or no data for too long): wait 15 s and continue
+     (`server_retries`, default 2);
    - the turn ended early with time left: continue once (`continue_nudges`);
    - after the time limit, or when continuing didn't finish it: ask once for
      the report only (`report_requested: true`).
@@ -334,6 +335,17 @@ endpoint's sampling on Anthropic Messages and OpenAI Responses requests; holds
 requests beyond the [request limit](#adaptive-request-limit); watches replies
 for server failures; and records each web search and fetch for the result.
 
+A server that goes silent counts as a failure too: no first token within
+`first_token_timeout_seconds` (default 1200, which covers a model load and a
+long prompt), or no data for `idle_timeout_seconds` (default 300) once the
+reply has begun. The gateway then cuts the reply, and the job resumes through
+`server_retries` instead of waiting out its time limit. After any failure, each
+new request first checks that the server answers its model list; if it
+doesn't, the request fails at once. `progress JOB` shows recent failures
+(`server_failures`) and whether the server is failing now (`server_failing`).
+The harnesses' own stream timers are set a minute longer, so the gateway acts
+first.
+
 ### Web MCP bridge
 
 [`web_mcp_bridge.py`](subcontract/web_mcp_bridge.py) is a small MCP server
@@ -390,7 +402,8 @@ above the repo, and in-repo ones the harness doesn't read natively.
   transcript is watched for tool-interface loops.
 - **Codex:** `codex exec --json` with a per-job `CODEX_HOME`: a Responses
   provider pointed at the gateway, `model_reasoning_effort`,
-  apps/plugins/multi-agent and hosted web search off, project config
+  apps/plugins, subagents (`[agents] enabled = false` and
+  `multi_agent_v2 = false`), goals and hosted web search off, project config
   untrusted, and Codex's own sandbox off (subcontract's sandbox confines it).
 
 **Adding a harness.** Each harness is one adapter class in

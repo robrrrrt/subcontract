@@ -87,6 +87,10 @@ class ClaudeCode(Harness):
                "ANTHROPIC_DEFAULT_HAIKU_MODEL": model, "CLAUDE_CODE_SUBAGENT_MODEL": model,
                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
                "API_TIMEOUT_MS": str(cfg["timeout_seconds"] * 1000), "CLAUDE_CONFIG_DIR": str(home / "claude"),
+               # the gateway detects a silent server (first_token_timeout_seconds, idle_timeout_seconds) and
+               # records why; Claude Code's own stream timers wait a minute longer so the gateway acts first
+               "CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS": str((cfg["first_token_timeout_seconds"] + 60) * 1000),
+               "CLAUDE_STREAM_IDLE_TIMEOUT_MS": str((cfg["idle_timeout_seconds"] + 60) * 1000),
                # its Bash tool otherwise works in /tmp/claude-<uid>, which the macOS sandbox doesn't let it write
                "CLAUDE_CODE_TMPDIR": str(home / "tmp")}
         if context:
@@ -259,12 +263,17 @@ class Codex(Harness):
             lines.append("model_reasoning_effort = " + q(self.efforts.get(cfg["effort"], cfg["effort"])))
         if context:
             lines += [f"model_context_window = {context}", f"model_auto_compact_token_limit = {int(context * 0.8)}"]
-        lines += ["[features]", "apps = false", "plugins = false", "multi_agent = false", "goals = false",
+        # No subagents: each would be another request on the same server. [agents] enabled = false removes
+        # the multi_agent V1 tools (the [features] flag for them is deprecated since Codex 0.171); V2's
+        # collaboration tool ignores it and is turned off by its own feature flag.
+        lines += ["[features]", "apps = false", "plugins = false", "multi_agent_v2 = false", "goals = false",
+                  "[agents]", "enabled = false",
                   "[analytics]", "enabled = false",
                   "[model_providers.subcontract]", 'name = "subcontract"', 'wire_api = "responses"',
                   "base_url = " + q(gateway.url + "/v1"), 'env_key = "SUBCONTRACT_TOKEN"',
                   "requires_openai_auth = false", "supports_websockets = false", "request_max_retries = 2",
-                  "stream_max_retries = 2", f"stream_idle_timeout_ms = {cfg['timeout_seconds'] * 1000}",
+                  "stream_max_retries = 2", # Codex's one idle timer also covers the wait for the first token; the gateway's act first
+                  f"stream_idle_timeout_ms = {(cfg['first_token_timeout_seconds'] + 60) * 1000}",
                   # untrusted: project .codex config in the snapshot is not imported; AGENTS.md still loads
                   "[projects." + q(str(cwd)) + "]", 'trust_level = "untrusted"']
         return "\n".join(lines) + "\n"

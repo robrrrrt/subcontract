@@ -4,7 +4,9 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -33,10 +35,24 @@ STREAMS = {
 class Upstream(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers["content-length"]))
+        case = json.loads(self.headers["x-case"])
+        if case == "silent_before_first_token":
+            time.sleep(3)
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
-        self.wfile.write(STREAMS[json.loads(self.headers["x-case"])])
+        if case == "silent_mid_reply":  # a crashed or hung server: the connection stays open, nothing arrives
+            self.wfile.write(sse(TEXT))
+            self.wfile.flush()
+            time.sleep(3)
+        elif case != "silent_before_first_token":
+            self.wfile.write(STREAMS[case])
+
+    def do_GET(self):  # the model list the gateway checks after a failure
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data": [{"id": "m"}]}')
 
     def log_message(self, *a):
         pass
@@ -66,6 +82,58 @@ class GatewayNoticesFailedReplies(unittest.TestCase):
         self.assertIn("process memory limit exceeded", seen["omlx_abort"])
         self.assertEqual(seen["error_event"], "out of memory")
         self.assertEqual(len(gw.failures), 3)
+
+
+class GatewayNoticesSilentServer(unittest.TestCase):
+    """A server that stops sending without closing the connection fails the reply after the idle or
+    first-token timeout instead of holding it for the job's whole time limit."""
+
+    def test_silence_then_unreachable(self):
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        cfg = core.validate({"endpoints": {"t": {"base_url": "u", "api_key": "k", "model": "m"}}})
+        cfg.update(idle_timeout_seconds=1, first_token_timeout_seconds=1, ready_timeout_seconds=1)
+        ep = dict(cfg["endpoints"]["t"], name="silence-test", base_url=f"http://127.0.0.1:{up.server_port}",
+                  api_key="REAL")
+        gw = core.Gateway(cfg, ep)
+        with tempfile.TemporaryDirectory() as d:
+            gw.state = Path(d) / "gateway.json"
+
+            def call(case):
+                req = urllib.request.Request(gw.url + "/v1/messages", data=b'{"model":"m","stream":true}',
+                                             headers={"x-api-key": gw.token, "x-case": json.dumps(case)})
+                t0 = time.time()
+                try:
+                    body, code = urllib.request.urlopen(req, timeout=10).read(), 200
+                except urllib.error.HTTPError as e:
+                    body, code = b"", e.code
+                return body, code, time.time() - t0, gw.last_failure and gw.last_failure["error"]
+
+            try:
+                body, code, took, err = call("silent_mid_reply")
+                self.assertLess(took, 2.5)
+                self.assertIn(b"text_delta", body)  # what arrived was passed on, then the stream was cut
+                self.assertNotIn(b"message_stop", body)
+                self.assertIn("mid-reply", err)
+                _, code, took, err = call("silent_before_first_token")
+                self.assertEqual(code, 502)
+                self.assertLess(took, 2.5)
+                self.assertIn("before the first token", err)
+                _, code, _, err = call("complete")  # the server answers its model list: the request goes through
+                self.assertEqual((code, err), (200, None))
+                _, _, _, err = call("cut")
+                self.assertTrue(err)
+                up.shutdown()
+                up.server_close()
+                _, code, took, err = call("complete")  # server gone: fails at once
+                self.assertEqual(code, 503)
+                self.assertLess(took, 2)
+                self.assertIn("unreachable", err)
+                state = json.loads(gw.state.read_text())
+                self.assertIn("unreachable", state["last_failure"]["error"])
+                self.assertEqual(len(state["failures"]), 4)
+            finally:
+                gw.close()
 
 
 class Followups(unittest.TestCase):

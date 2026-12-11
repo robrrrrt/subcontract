@@ -91,6 +91,7 @@ def cmd_run(cfg, args):
     jid = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", args.id or "job")[:40]
     job = core.STATE / "jobs" / jid
     job.mkdir(parents=True)
+    gateway.state = job / "gateway.json"
     meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
             "model": model, "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
             "web": web_names, "network": network, "effort": cfg["effort"], "timeout": timeout,
@@ -226,8 +227,14 @@ def cmd_progress(cfg, args):
     if not log:
         raise Problem("no transcript yet")
     steps = h.steps(job)
-    emit({"job": job.name, "harness": h.name, "finished": (job / "result.json").exists(), "steps": len(steps),
-          "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime), "recent": steps[-args.last:]})
+    out = {"job": job.name, "harness": h.name, "finished": (job / "result.json").exists(), "steps": len(steps),
+           "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime), "recent": steps[-args.last:]}
+    try:  # written by the job's gateway when a model reply fails; last_failure is None once one succeeds
+        gw = json.loads((job / "gateway.json").read_text())
+        out.update(server_failures=gw["failures"][-5:], server_failing=gw["last_failure"])
+    except (OSError, ValueError, KeyError):
+        pass
+    emit(out)
 
 
 def cmd_apply(cfg, args):

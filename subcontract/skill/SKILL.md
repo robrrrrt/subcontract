@@ -136,7 +136,8 @@ A job stopped with status `interface_loop` means the model couldn't use the
 tools (wrong names or argument keys repeated); do the work yourself.
 
 Other commands: `check-harness`, `list`, `show JOB`, `progress JOB` (recent
-steps of a running job; only if it runs unusually long). Never start a worker
+steps of a running job, and `server_failing` while the model server is down;
+only if it runs unusually long). Never start a worker
 from inside a worker.
 
 ## Limits

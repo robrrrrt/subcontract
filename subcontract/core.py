@@ -38,6 +38,7 @@ DEFAULTS = {
     "ready_timeout_seconds": 3, "max_queue": 2, "max_requests": 0, "capacity_probe_seconds": 300, "snapshot_max_mb": 500, "summary_max_chars": 6000,
     "writable_paths": [], "instructions_max_chars": 8000, "report_grace_seconds": 600,
     "interface_stop_identical": 3, "interface_stop_consecutive": 5, "continue_nudges": 1, "server_retries": 2,
+    "first_token_timeout_seconds": 1200, "idle_timeout_seconds": 300,
     "effort": "high", "network": False, "co_author_email": "",
     "hide_paths": ["~/.ssh", "~/.gnupg", "~/.aws", "~/.config", "~/.codex", "~/.claude", "~/.claude.json",
                    "~/.netrc", "~/.git-credentials", "~/.npmrc", "~/.docker", "~/.local/state/subcontract"],
@@ -48,6 +49,7 @@ RANGES = {"timeout_seconds": (60, 14400), "check_timeout_seconds": (10, 7200), "
           "snapshot_max_mb": (1, 20000), "summary_max_chars": (500, 100000), "report_grace_seconds": (0, 1800),
           "interface_stop_identical": (0, 100), "interface_stop_consecutive": (0, 100),
           "continue_nudges": (0, 3), "server_retries": (0, 5),
+          "first_token_timeout_seconds": (60, 7200), "idle_timeout_seconds": (30, 3600),
           "instructions_max_chars": (0, 200000)}
 # Model servers with an adapter for their own admin API (server_admin = true). An adapter module provides
 # server_info(ep, model, timeout), preload(ep, model, timeout) and suggestions(cfg, ep, info); see server_omlx.py.
@@ -577,6 +579,7 @@ class Gateway:
 
     def __init__(self, cfg, ep, known=None):
         self.token = secrets.token_hex(24)
+        self.cfg, self.ep = cfg, ep
         self.limiter = limiter(cfg, ep, known)
         self.web = []       # web searches and fetches relayed for the worker (the web MCP bridge)
         self.unix = None
@@ -584,6 +587,7 @@ class Gateway:
         self.failures = []  # model replies the server failed or cut off: {"at", "error"}
         self.last_failure = None  # the most recent model call's failure, None once a call succeeds
         self.upstream = set()  # open connections to the model server, cut by close()
+        self.state = None   # job folder file that mirrors the failures, for `progress` while the job runs
         self.closed = False
         up = urllib.parse.urlsplit(ep["base_url"])
         gw = self
@@ -609,6 +613,16 @@ class Gateway:
                         gw.web.append(item)
                 if body and model_call:
                     body = apply_sampling(body, ep)
+                # After a failure, a server that doesn't answer a quick check (crashed, hung, restarting) fails
+                # the request at once rather than holding it for the first-token timeout; the job's server
+                # retries then resume the worker once it is back.
+                if model_call and gw.last_failure and not gw.reachable():
+                    gw.record(f"model server unreachable (checked after: {gw.last_failure['error']})"[:300])
+                    try:
+                        self.send_error(503, "model server unreachable")
+                    except OSError:
+                        pass
+                    return
                 rid, status = secrets.token_hex(8), 0
                 # A request whose harness hung up (killed at a timeout) while it waited for capacity is dropped
                 # rather than sent: the server would generate a reply nobody reads.
@@ -617,8 +631,10 @@ class Gateway:
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in Gateway.HOP}
                 headers.update({"x-api-key": ep["api_key"], "Authorization": "Bearer " + ep["api_key"]})
                 conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
-                conn = conn_cls(up.netloc, timeout=cfg["timeout_seconds"])
-                sock = None
+                # Until the reply's first token the server may be loading the model or reading a long prompt;
+                # after it, a silent connection means the server stalled or died without closing it.
+                conn = conn_cls(up.netloc, timeout=cfg["first_token_timeout_seconds"])
+                sock, started, generating = None, False, False
                 try:
                     conn.connect()
                     sock = conn.sock  # kept: http.client drops conn.sock once a reply that closes is underway
@@ -637,11 +653,15 @@ class Gateway:
                             self.send_header(k, v)
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    started = True
                     tail, ended, error, client_gone = b"", False, None, False
                     while chunk := resp.read1(65536):
-                        if watching and b"delta" in chunk:  # first generated content, in either API
-                            gw.limiter.first_token(rid)
-                            watching = False
+                        if not generating and b"delta" in chunk:  # first generated content, in either API
+                            generating = True
+                            sock.settimeout(cfg["idle_timeout_seconds"])
+                            if watching:
+                                gw.limiter.first_token(rid)
+                                watching = False
                         if model_call and streaming:
                             scan = tail + chunk
                             ended = ended or bool(Gateway.STREAM_END.search(scan))
@@ -665,11 +685,15 @@ class Gateway:
                         if error:
                             status = 503  # the server ran out of something (memory, slots): lower the limit
                 except (OSError, http.client.HTTPException) as e:
+                    if isinstance(e, TimeoutError):
+                        wait = cfg["idle_timeout_seconds" if generating else "first_token_timeout_seconds"]
+                        e = f"no data for {wait} s " + ("mid-reply" if generating else "before the first token")
                     if model_call:
                         gw.record(f"model server: {e}")
                         status = 503
-                    try:
-                        self.send_error(502, f"model server: {e}")
+                    try:  # once the reply has begun, closing the connection cuts the stream; the harness sees that
+                        if not started:
+                            self.send_error(502, f"model server: {e}")
                     except OSError:
                         pass
                 finally:
@@ -694,9 +718,24 @@ class Gateway:
 
     def record(self, error):
         with self.lock:
+            if not error and not self.last_failure:
+                return
             self.last_failure = {"at": time.strftime("%H:%M:%S"), "error": error} if error else None
             if error:
                 self.failures = (self.failures + [self.last_failure])[-20:]
+            if self.state:
+                try:
+                    self.state.write_text(json.dumps({"last_failure": self.last_failure, "failures": self.failures}))
+                except OSError:
+                    pass
+
+    def reachable(self):
+        """Whether the server answers its model list within the readiness timeout."""
+        try:
+            http_json(self.ep, "/v1/models", self.cfg["ready_timeout_seconds"])
+            return True
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            return False
 
     def listen_unix(self, path):
         """Also serve on a Unix socket (for a sandbox without network); returns its path."""
