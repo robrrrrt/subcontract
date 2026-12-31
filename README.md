@@ -170,7 +170,7 @@ single job.
 | `--network` | Let the worker and its checks use the network. | `network` (off) |
 | `--web` | Give the worker web search and fetch. | endpoint `web` |
 | `--link PATH` | Expose an ignored repo path read-only, e.g. a build cache. | |
-| `--cwd`, `--task`, `--id` | Working folder, task text instead of stdin, job id label. | |
+| `--cwd`, `--task`, `--id` | Working folder, task text instead of stdin, job id label. Lookup prefers a full ID, then an exact label, then a unique substring. | |
 | `--dry-run` | Print the composed prompts and their size; run nothing. | |
 
 ### Network and web access
