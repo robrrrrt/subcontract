@@ -38,6 +38,9 @@ def cmd_ready(cfg, args):
     h, why = H.select(cfg, ep, args.harness)
     out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox,
                config_sources=cfg.get("sources", {}))
+    if out.get("model_fits") is False:
+        emit(dict(out, ready=False, free_slots=0))
+        return 2
     core.take_slot(cfg).close()
     used = max(out["endpoint_jobs"], out["requests_in_flight"] + out["requests_waiting"])
     available = out["request_limit"] - used
@@ -96,7 +99,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
         ep = core.endpoint(cfg, args.endpoint)
     else:
         ep, info = core.select_endpoint(cfg, args.endpoint, args.model, compatible, preload=True)
-        slot.write(ep["name"])
+        slot.write(ep["name"] + "\n" + (args.model or ep["model"]))
         slot.flush()
     h, why = compatible(ep)
     bridge = args.web and ep["web"]

@@ -167,6 +167,29 @@ class EndpointFallback(unittest.TestCase):
             self.assertEqual(core.select_endpoint(cfg)[0]["name"], "two")
         self.assertEqual(core.select_endpoint(cfg)[0]["name"], "one")
 
+    @mock.patch.object(core, "probe")
+    def test_cold_model_needs_room_beside_busy_model(self, probe):
+        cfg = config(endpoint=["one", "two"], endpoints=self.endpoints)
+        cold = {"model": "A", "loaded": ["B"], "queue": 1, "server_admin": {
+            "model_loaded": False, "memory_free_gb": -6.2, "model_size_gb": 18.9, "memory_available_gb": 12.7}}
+        probe.side_effect = lambda cfg, ep, model: dict(cold) if ep["name"] == "one" else {}
+        args = cli.parser().parse_args(["ready", "--endpoint", "one", "--model", "A"])
+        with mock.patch.object(cli, "emit") as emit, mock.patch.object(H.ClaudeCode, "version", return_value="v"):
+            self.assertEqual(cli.cmd_ready(cfg, args), 2)
+            out = emit.call_args.args[0]
+            self.assertFalse(out["ready"] or out["model_fits"] or out["free_slots"])
+            self.assertIn("18.9 GB", out["error"])
+        self.assertEqual(core.select_endpoint(cfg, model="A", preload=True)[0]["name"], "two")
+        cold["queue"] = 0
+        self.assertEqual(core.select_endpoint(cfg, model="A")[0]["name"], "one")
+        with core.take_slot(cfg) as slot:
+            slot.write("one\nB")
+            slot.flush()
+            with self.assertRaisesRegex(core.Problem, "B"):
+                core.select_endpoint(cfg, "one", "A", preload=True)
+            cold["server_admin"]["model_loaded"] = True
+            self.assertEqual(core.select_endpoint(cfg, "one", model="A")[0]["name"], "one")
+
     @mock.patch.object(core.server_omlx, "preload", side_effect=RuntimeError("HTTP 507: insufficient memory"))
     @mock.patch.object(core, "probe")
     def test_run_skips_failed_preload_before_starting_worker(self, probe, preload):
