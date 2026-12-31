@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import server_omlx
+from . import server_ollama, server_omlx
 from .capacity import Limiter
 
 HOME = Path.home()
@@ -54,7 +54,7 @@ RANGES = {"timeout_seconds": (60, 14400), "check_timeout_seconds": (10, 7200), "
           "instructions_max_chars": (0, 200000)}
 # Model servers with an adapter for their own admin API (server_admin = true). An adapter module provides
 # server_info(ep, model, timeout), preload(ep, model, timeout) and suggestions(cfg, ep, info); see server_omlx.py.
-SERVERS = {"omlx": server_omlx}
+SERVERS = {"omlx": server_omlx, "ollama": server_ollama}
 CO_AUTHOR = re.compile(r"[^<>\n]+ <[^<>\s]+@[^<>\s]+>")
 CO_AUTHOR_EMAIL = "367519190+subcontract-worker@users.noreply.github.com"  # GitHub account subcontract-worker
 

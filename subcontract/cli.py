@@ -98,6 +98,11 @@ def cmd_run(cfg, args):
     if server and "error" not in server and not server["model_loaded"]:
         try:  # load now, so a cold load doesn't eat into the worker's time
             load_seconds = core.SERVERS[ep["server"]].preload(ep, model, min(900, max(120, 3 * server["load_estimate_seconds"])))
+            if ep["server"] == "ollama":
+                # The running context may be smaller than the model's advertised maximum.
+                loaded = core.SERVERS["ollama"].server_info(ep, model, cfg["ready_timeout_seconds"])
+                if loaded.get("model_loaded"):
+                    server = loaded
         except RuntimeError as e:
             slot.close()
             raise Problem(str(e))
@@ -125,6 +130,8 @@ def cmd_run(cfg, args):
             if src.resolve() not in [w, *w.parents]:
                 raise Problem(f"--write {w} is outside the repository")
         context = min(info.get("context_tokens") or cfg["context_tokens"], cfg["context_tokens"])
+        if server.get("model_context_window"):
+            context = min(context, server["model_context_window"])
         env = core.base_env(job, h.env(job, cfg, model, context, gateway))
         system_file = job / "system-prompt.txt"
         system_file.write_text(system)

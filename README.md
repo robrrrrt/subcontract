@@ -269,6 +269,20 @@ parallel requests help only while memory lasts: the jobs' contexts together
 request limit drops and the worker is resumed; on a memory-tight server also
 lower `context_tokens` or run fewer jobs.
 
+### Ollama
+
+Set `server = "ollama"` and `server_admin = true` in the endpoint table.
+Use the server root (typically `http://127.0.0.1:11434`) and the model ID
+from `/v1/models`. Set the API key to a placeholder for a local server
+without authentication. Choose the API your worker uses.
+
+`ready` checks [running models](https://docs.ollama.com/api/ps) and
+[model settings](https://docs.ollama.com/api-reference/show-model-details).
+The running context takes precedence over the configured and model context.
+Explicit sampling values in your endpoint override model defaults.
+`run` [preloads a cold model](https://docs.ollama.com/faq) with an empty
+generate request. The gateway learns parallel capacity as requests run.
+
 ### Extra with oMLX
 
 [oMLX](https://github.com/jundot/omlx) on Apple silicon speaks both APIs, so
