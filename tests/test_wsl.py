@@ -38,11 +38,15 @@ class WSL(unittest.TestCase):
     @unittest.skipUnless(wsl.version() == 2, "requires a real WSL2 distribution")
     def test_live_windows_boundary(self):
         core.wsl_boundary(core.DEFAULTS, Path.cwd())
+        canaries = list(Path("/mnt/c/Users").glob("*/subcontract-fixture.txt"))
+        if os.environ.get("SUBCONTRACT_REQUIRE_CANARY"):
+            self.assertTrue(canaries)
         with tempfile.TemporaryDirectory() as d:
             job = Path(d)
             env = core.base_env(job, {})
             argv = core.sandbox_argv(job, job, core.DEFAULTS, network=False)
             probe = ('test ! -x /init && test ! -e /mnt/c/Windows && test ! -e /run/WSL/interop '
+                     '&& ! compgen -G "/mnt/c/Users/*/subcontract-fixture.txt" '
                      '&& ! command -v cmd.exe && test -z "$WSL_INTEROP" && touch wrote')
             subprocess.run(argv + ["bash", "-c", probe], cwd=job, env=env, check=True, timeout=15)
             self.assertTrue((job / "wrote").exists())

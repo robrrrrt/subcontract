@@ -2,9 +2,12 @@
 import ctypes
 import os
 import subprocess
+import threading
 import uuid
 from ctypes import wintypes as w
 from pathlib import Path
+
+_spawn_lock = threading.Lock()
 
 
 class StartupInfo(ctypes.Structure):
@@ -103,28 +106,41 @@ class Probe:
             raise
         return self
 
-    def launch(self, argv):
-        """Assign the job and package SID atomically at process creation. No handles are inherited."""
+    def launch(self, argv, channel=None):
+        """Assign the job and package SID atomically. Only the optional job channel is inherited."""
         count = ctypes.c_size_t()
-        initialize(None, 2, 0, ctypes.byref(count))
+        entries = 3 if channel else 2
+        initialize(None, entries, 0, ctypes.byref(count))
         attributes = ctypes.create_string_buffer(count.value)
-        checked(initialize(attributes, 2, 0, ctypes.byref(count)))
+        checked(initialize(attributes, entries, 0, ctypes.byref(count)))
         try:
             caps = SecurityCapabilities(sid=self.sid)
             jobs = (w.HANDLE * 1)(self.job)
             # PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES and PROC_THREAD_ATTRIBUTE_JOB_LIST
             for key, value in ((0x20009, caps), (0x2000D, jobs)):
                 checked(update(attributes, 0, key, ctypes.byref(value), ctypes.sizeof(value), None, None))
+            if channel:
+                handles = (w.HANDLE * 1)(channel.fileno())
+                checked(update(attributes, 0, 0x20002, handles, ctypes.sizeof(handles), None, None))
             startup = StartupInfo(size=ctypes.sizeof(StartupInfo), attributes=ctypes.addressof(attributes))
             process = ProcessInfo()
             command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
             system = os.environ["SystemRoot"]
-            env = {"SystemRoot": system, "PATH": system + r"\System32", "TEMP": str(self.workspace),
+            # CreateProcessW resolves the package profile under LOCALAPPDATA.
+            env = {"LOCALAPPDATA": os.environ["LOCALAPPDATA"], "SYSTEMROOT": system,
+                   "PATH": system + r"\System32", "TEMP": str(self.workspace),
                    "TMP": str(self.workspace), "USERPROFILE": str(self.workspace)}
             block = ctypes.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0")
             # CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-            checked(start(argv[0], command, None, None, False, 0x08080400, block, str(self.workspace),
-                          ctypes.byref(startup), ctypes.byref(process)))
+            with _spawn_lock:
+                if channel:
+                    os.set_handle_inheritable(channel.fileno(), True)
+                try:
+                    checked(start(argv[0], command, None, None, bool(channel), 0x08080400, block, str(self.workspace),
+                                  ctypes.byref(startup), ctypes.byref(process)))
+                finally:
+                    if channel:
+                        os.set_handle_inheritable(channel.fileno(), False)
             close(process.thread)
             return process.process
         finally:

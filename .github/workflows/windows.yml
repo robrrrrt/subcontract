@@ -49,4 +49,6 @@ jobs:
           wsl.exe --install -d Debian --web-download --no-launch
           wsl.exe --list --verbose
           wsl.exe -d Debian -u root -- bash -ec 'apt-get update -qq && apt-get install -y -qq python3 git bubblewrap && useradd -m -s /bin/bash fixture'
-          wsl.exe -d Debian -u fixture -- bash -ec 'mkdir -p ~/src && cp -r subcontract tests ~/src/ && cd ~/src && uname -r && python3 -m unittest discover -s tests -k WSL -v'
+          $canary = Join-Path $env:USERPROFILE 'subcontract-fixture.txt'
+          Set-Content -Path $canary -Value 'Windows canary'
+          wsl.exe -d Debian -u fixture -- bash -ec 'mkdir -p ~/src && cp -r subcontract tests ~/src/ && cd ~/src && uname -r && python3 --version && bwrap --version && git --version && SUBCONTRACT_REQUIRE_CANARY=1 python3 -m unittest discover -s tests -v'
