@@ -141,7 +141,10 @@ exact model. [Config file](#config-file) says how to change it.
    `end_turn_without_report`, `timeout`, `server_error`, `harness_exit`,
    `memory_guard` or `interface_loop`. If Claude Code's result is missing or incomplete,
    subcontract counts turns and tokens in the session transcript from the
-   start of that attempt.
+   start of that attempt. The result links the saved JSONL via `transcript`.
+   `tool_stats.rejections` lists tools, argument keys, rejection classes and
+   message IDs (turns). Claude Code's `unrecognized_model` notice is advisory.
+   It alone cannot tell you whether a tool failed.
 6. **Result.** The snapshot is diffed against the baseline, changes outside
    `--write` are flagged, and each `--check` runs in the same sandbox. A
    change job with no changes gets a `no_changes` warning and a non-zero exit,

@@ -43,6 +43,9 @@ class Harness:
         """Register MCP servers ({name: {command, args, env}}) in the job's private harness config."""
         raise NotImplementedError
 
+    def warnings(self, job):
+        return []
+
     def version(self):
         try:
             return subprocess.run([self.binary, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
@@ -164,6 +167,13 @@ class ClaudeCode(Harness):
     def transcript(self, job):
         logs = sorted((job / "home/claude/projects").glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime)
         return logs[-1] if logs else None
+
+    def warnings(self, job):
+        with (job / "worker.err").open(errors="replace") as err:
+            if any("[claude-code:unrecognized_model]" in line for line in err):
+                return ["unrecognized_model: Claude Code did not recognize this model. "
+                        "Model-specific defaults may differ. Check tool_stats for actual rejections."]
+        return []
 
     def tool_uses(self, job):
         for d in jsonl(self.transcript(job)):
@@ -408,7 +418,7 @@ class Codex(Harness):
 
 
 def interface_stats(results, cfg):
-    st = {"tool_calls": len(results), "interface_rejections": sum(1 for _, c in results if c),
+    st = {"rejections": [], "tool_calls": len(results), "interface_rejections": sum(1 for _, c in results if c),
           "first_call_valid": (results[0][1] is None) if results else None, "recoveries": 0,
           "max_identical_rejections": 0, "max_consecutive_rejections": 0}
     identical, consecutive, stop, counted = {}, 0, None, set()
@@ -418,6 +428,7 @@ def interface_stats(results, cfg):
                 st["recoveries"] += 1
             identical, consecutive = {}, 0
             continue
+        st["rejections"].append({"tool": name, "keys": list(keys), "class": cls, "turn": turn})
         fp = (name, keys, cls)
         if (turn, fp) not in counted:  # identical parallel calls in one turn count once
             counted.add((turn, fp))
