@@ -32,6 +32,17 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["endpoints"]["local"]["base_url"], "http://h:8000")
         self.assertEqual((cfg["effort"], cfg["endpoints"]["local"]["sampling"]), ("high", {}))
 
+    def test_brief_threshold(self):
+        with self.assertRaises(core.Problem):
+            config(brief_warn_words=-1)
+        for limit, warn in [(0, False), (2, False), (1, True)]:
+            with mock.patch.object(core, "load_config", return_value=config(brief_warn_words=limit)), \
+                    mock.patch("builtins.print") as output:
+                self.assertEqual(cli.main(["run", "--dry-run", "--task", "one  two"]), 0)
+                counts = json.loads(output.call_args_list[-2].args[0])
+                self.assertEqual(counts["brief_words"], 2)
+                self.assertEqual(bool(counts["warnings"]), warn)
+
     def test_co_author(self):
         cfg = config()
         ep = cfg["endpoints"]["local"]

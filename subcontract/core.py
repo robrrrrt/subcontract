@@ -37,7 +37,7 @@ HARNESS_CHOICES = ("auto", "claude-code", "codex")
 DEFAULTS = {
     "harness": "auto", "fallback_harness": "claude-code", "endpoint": None,
     "timeout_seconds": 1800, "check_timeout_seconds": 900, "max_concurrent": 8, "context_tokens": 131072,
-    "ready_timeout_seconds": 3, "max_queue": 2, "max_requests": 0, "capacity_probe_seconds": 300, "snapshot_max_mb": 500, "summary_max_chars": 6000,
+    "ready_timeout_seconds": 3, "max_queue": 2, "max_requests": 0, "capacity_probe_seconds": 300, "brief_warn_words": 300, "snapshot_max_mb": 500, "summary_max_chars": 6000,
     "writable_paths": [], "instructions_max_chars": 8000, "report_grace_seconds": 600,
     "interface_stop_identical": 3, "interface_stop_consecutive": 5, "continue_nudges": 1, "server_retries": 2, "harness_retries": 1,
     "first_token_timeout_seconds": 1200, "idle_timeout_seconds": 300,
@@ -48,7 +48,7 @@ DEFAULTS = {
 RANGES = {"timeout_seconds": (60, 14400), "check_timeout_seconds": (10, 7200), "max_concurrent": (1, 8),
           "context_tokens": (16384, 1048576), "ready_timeout_seconds": (1, 30), "max_queue": (0, 64),
           "max_requests": (0, 64), "capacity_probe_seconds": (60, 7200),
-          "snapshot_max_mb": (1, 20000), "summary_max_chars": (500, 100000), "report_grace_seconds": (0, 1800),
+          "brief_warn_words": (0, 100000), "snapshot_max_mb": (1, 20000), "summary_max_chars": (500, 100000), "report_grace_seconds": (0, 1800),
           "interface_stop_identical": (0, 100), "interface_stop_consecutive": (0, 100),
           "continue_nudges": (0, 3), "server_retries": (0, 5), "harness_retries": (0, 3),
           "first_token_timeout_seconds": (60, 7200), "idle_timeout_seconds": (30, 3600),

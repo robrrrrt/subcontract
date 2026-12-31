@@ -79,6 +79,11 @@ def cmd_run(cfg, args):
 
 
 def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
+    words = len(task.split())
+    limit = cfg["brief_warn_words"]
+    advisory = []
+    if limit and words > limit:
+        advisory.append(f"long_brief: {words} words exceeds brief_warn_words ({limit})")
     network = args.network or (cfg["network"] and not args.allow_host)
 
     def compatible(ep):
@@ -107,6 +112,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
         user = core.build_prompt(task, args.write, args.check, Path("."))
         print(f"[harness {h.name} ({why}), endpoint {ep['name']}, model {model}]")
         print(system + "\n----- user prompt -----\n" + user)
+        print(json.dumps({"brief_words": words, "warnings": advisory}), file=sys.stderr)
         print(f"----- {len(system)} + {len(user)} chars (~{(len(system) + len(user)) // 4} tokens) -----", file=sys.stderr)
         return 0
     h.verify(cfg)
@@ -243,6 +249,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
         if kind in core.WRITING_KINDS and not changed:
             warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
         blocking_warning = bool(warnings)
+        warnings.extend(advisory)
         warnings.extend(h.warnings(job))
         transcript = h.transcript(job)
         stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
@@ -263,7 +270,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
                   "changed": changed, "scope_violations": violations,
                   "checks": checks, "checks_passed": all(c["exit"] == 0 for c in checks) if checks else None,
                   "patch": str(job / "changes.patch"), "patch_bytes": patch_bytes,
-                  "warnings": warnings, "report": str(job / "report.md"),
+                  "brief_words": words, "warnings": warnings, "report": str(job / "report.md"),
                   "summary": core.summarize(text, cfg["summary_max_chars"], job / "report.md")}
         if not text and code:
             result["error_tail"] = (job / "worker.err").read_text(errors="replace")[-1500:]

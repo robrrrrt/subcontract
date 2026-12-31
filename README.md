@@ -174,7 +174,7 @@ single job.
 | `--web` | Give the worker web search and fetch. | endpoint `web` |
 | `--link PATH` | Expose an ignored repo path read-only, e.g. a build cache. | |
 | `--cwd`, `--task`, `--id` | Working folder, task text instead of stdin, job id label. Lookup prefers a full ID, then an exact label, then a unique substring. | |
-| `--dry-run` | Print the composed prompts and their size; run nothing. | |
+| `--dry-run` | Preview prompts. Both dry runs (stderr) and results include `brief_words` and `warnings`. Above `brief_warn_words` (300 by default, 0 disables), `long_brief` is advisory. The original brief stays in `task.txt`. | |
 
 ### Network and web access
 
