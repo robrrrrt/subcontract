@@ -240,7 +240,10 @@ def select_endpoint(cfg, name=None, model=None, compatible=None, *, preload=Fals
                 compatible(ep)
             info = probe(cfg, ep, model or ep["model"])
             cap = limiter(cfg, ep, server_max(info)).snapshot()
-            if len(names) > 1 and cap["requests_in_flight"] + cap["requests_waiting"] >= cap["request_limit"]:
+            requests = cap["requests_in_flight"] + cap["requests_waiting"]
+            jobs = busy_slots(cfg, candidate)
+            cap["endpoint_jobs"] = jobs
+            if len(names) > 1 and max(requests, jobs) >= cap["request_limit"]:
                 raise Problem("no-free-slot")
             server = info.get("server_admin") or {}
             if preload and server.get("model_loaded") is False:
@@ -320,26 +323,29 @@ def slot_path(i):
     return STATE / f"slot-{i}.lock"
 
 
-def busy_slots(cfg):
+def busy_slots(cfg, endpoint_name=None):
     n = 0
     for i in range(cfg["max_concurrent"]):
         if not slot_path(i).exists():
             continue
-        with slot_path(i).open("a") as f:
+        with slot_path(i).open("r") as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(f, fcntl.LOCK_UN)
             except BlockingIOError:
-                n += 1
+                if endpoint_name is None or f.read() == endpoint_name:
+                    n += 1
     return n
 
 
 def take_slot(cfg):
     STATE.mkdir(parents=True, exist_ok=True)
     for i in range(cfg["max_concurrent"]):
-        f = slot_path(i).open("w")
+        f = slot_path(i).open("a")
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Clear the previous owner only after the claim succeeds.
+            f.truncate(0)
             return f
         except BlockingIOError:
             f.close()

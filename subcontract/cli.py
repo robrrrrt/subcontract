@@ -39,7 +39,8 @@ def cmd_ready(cfg, args):
     out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox,
                config_sources=cfg.get("sources", {}))
     core.take_slot(cfg).close()
-    available = out["request_limit"] - out["requests_in_flight"] - out["requests_waiting"]
+    used = max(out["endpoint_jobs"], out["requests_in_flight"] + out["requests_waiting"])
+    available = out["request_limit"] - used
     out["free_slots"] = max(0, min(cfg["max_concurrent"] - core.busy_slots(cfg), available))
     out["ready"] = True
     emit(out)
@@ -73,11 +74,11 @@ def cmd_run(cfg, args):
         raise Problem(f"--kind {kind} needs at least one --write path")
     if kind not in core.WRITING_KINDS and args.write:
         raise Problem(f"--kind {kind} is read-only; drop --write or use change/tests")
-    with contextlib.nullcontext() if args.dry_run else core.take_slot(cfg):
-        return run_job(cfg, args, task, allowed, cwd, kind, timeout)
+    with contextlib.nullcontext() if args.dry_run else core.take_slot(cfg) as slot:
+        return run_job(cfg, args, task, allowed, cwd, kind, timeout, slot)
 
 
-def run_job(cfg, args, task, allowed, cwd, kind, timeout):
+def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
     network = args.network or (cfg["network"] and not args.allow_host)
 
     def compatible(ep):
@@ -90,6 +91,8 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout):
         ep = core.endpoint(cfg, args.endpoint)
     else:
         ep, info = core.select_endpoint(cfg, args.endpoint, args.model, compatible, preload=True)
+        slot.write(ep["name"])
+        slot.flush()
     h, why = compatible(ep)
     bridge = args.web and ep["web"]
     native = list(h.web_tools) if args.web and not bridge else []
