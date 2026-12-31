@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from subcontract import capacity, core  # noqa: E402
@@ -69,6 +70,17 @@ class LimiterLogic(unittest.TestCase):
             self.lim.acquire(f"r{i}")
         self.lim.release("r2", 429)
         self.assertEqual(self.lim.snapshot()["request_limit"], 2)
+
+    def test_waiting_job_gets_next_slot_even_if_previous_owner_polls_first(self):
+        self.lim.pinned = 1
+        self.lim.acquire("first")
+        with self.lim._state() as s:
+            s["waiting"]["older"] = capacity.os.getpid()
+        self.lim.release("first")
+        with patch.object(capacity.time, "sleep") as poll:
+            self.assertFalse(self.lim.acquire("new", cancelled=lambda: poll.called))
+        self.assertTrue(self.lim.acquire("older"))
+        self.assertEqual(self.lim.snapshot()["requests_waiting"], 0)
 
     def test_pinned_never_moves(self):
         lim = capacity.Limiter(Path(self.dir.name), "p", 8, pinned=5, clock=self.clock)

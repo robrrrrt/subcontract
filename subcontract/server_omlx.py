@@ -9,6 +9,7 @@ and it loads the model before a job, so a cold load doesn't count against the wo
 suggestions() turns what it read into advice for `ready`; changing oMLX's settings is left to its owner.
 """
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -16,6 +17,17 @@ import urllib.request
 
 SAMPLING_KEYS = ("temperature", "top_p", "top_k")
 GB = 1 << 30
+
+
+def memory_guard(body):
+    """Recognize oMLX's prefill refusal without copying arbitrary error bodies into job metadata."""
+    if b"omlx prefill memory guard rejected" not in body.lower():
+        return None
+    message = "oMLX prefill memory guard rejected the prompt"
+    sizes = re.search(rb"require ~?([\d.]+ GB).*?prefill limit is ([\d.]+ GB)", body, re.I)
+    if sizes:
+        message += f" (peak {sizes[1].decode()}, limit {sizes[2].decode()})"
+    return message
 
 
 def _call(ep, path, timeout, method="GET"):

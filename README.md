@@ -138,8 +138,8 @@ exact model. [Config file](#config-file) says how to change it.
      the report only (`report_requested: true`).
 
    `stop_cause` says how it ended: `reported`, `report_requested`,
-   `end_turn_without_report`, `timeout`, `server_error`, `harness_exit` or
-   `interface_loop`. If Claude Code's result is missing or incomplete,
+   `end_turn_without_report`, `timeout`, `server_error`, `harness_exit`,
+   `memory_guard` or `interface_loop`. If Claude Code's result is missing or incomplete,
    subcontract counts turns and tokens in the session transcript from the
    start of that attempt.
 6. **Result.** The snapshot is diffed against the baseline, changes outside
@@ -345,6 +345,13 @@ endpoint's sampling on Anthropic Messages and OpenAI Responses requests; holds
 requests beyond the [request limit](#adaptive-request-limit); watches replies
 for server failures; and records each web search and fetch for the result.
 
+When the oMLX prefill memory guard rejects a prompt with HTTP 400, the
+gateway releases the request slot, waits 15 seconds and retries that same
+prompt up to `server_retries` times. The worker keeps its session. If the
+prompt still cannot fit, `status` and `stop_cause` are `memory_guard`.
+`warnings` includes the reported peak and limit when available. Run the job
+alone or reduce `context_tokens`.
+
 A server that goes silent counts as a failure too: no first token within
 `first_token_timeout_seconds` (default 1200, which covers a model load and a
 long prompt), or no data for `idle_timeout_seconds` (default 300) once the
@@ -356,6 +363,13 @@ doesn't, the request fails at once. `progress JOB` shows recent failures
 The harnesses' own stream timers are set a minute longer: their idle timers
 outlast the longer of the two timeouts, since they may already run before the
 first token. The gateway thus acts first and records why.
+
+For `server = "omlx"`, the gateway checks `/api/status` every 30 seconds
+until the first token. Two consecutive idle readings with no active or queued
+requests and no model loading indicate a lost request. The gateway reconnects
+and retries within `server_retries` if it has yet to forward response headers.
+Once forwarding has begun, it cuts the stalled stream and lets the worker
+resume. Busy servers and endpoints without activity data keep the full timeout.
 
 ### Web MCP bridge
 
@@ -376,7 +390,9 @@ All gateways on one endpoint share a request limit
 ([`capacity.py`](subcontract/capacity.py)), so requests beyond what the server
 can run wait in the gateway rather than in the server's queue, and that
 waiting is added back to the job's time limit. `ready` counts `free_slots`
-against it.
+against it. Queued jobs take turns, one request at a time. `progress JOB`
+shows `request_wait_seconds` for the oldest request still waiting for a slot,
+even before the worker records its first step. The field is null otherwise.
 
 Servers don't advertise their parallel capacity in any standard way, so it is
 learned from what every streaming server does when full: the response starts

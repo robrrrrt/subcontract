@@ -579,6 +579,37 @@ def run_limited(argv, env, cwd, timeout, stdout, stderr, watch=None, extra=None)
 
 # ---------------------------------------------------------------- gateway
 
+ACTIVITY_INTERVAL = 30  # seconds between independent checks before the first token
+
+
+class FirstTokenWatch:
+    """Interrupt a blocked HTTP read only when oMLX repeatedly reports an idle server."""
+    def __init__(self, ep, timeout, sock):
+        self.done = threading.Event()
+        self.lost = False
+        threading.Thread(target=self.watch, args=(ep, timeout, sock), daemon=True).start()
+
+    def watch(self, ep, timeout, sock):
+        was_idle = False
+        while not self.done.wait(ACTIVITY_INTERVAL):
+            try:
+                status = http_json(ep, "/api/status", timeout)
+            except (OSError, ValueError, http.client.HTTPException):
+                return  # preserve the normal timeout if activity cannot be verified
+            if not isinstance(status, dict) or self.done.is_set():
+                return
+            idle = (status.get("active_requests") == 0 and status.get("waiting_requests") == 0
+                    and not status.get("models_loading"))
+            if idle and was_idle:
+                self.lost = True
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            was_idle = idle
+
+
 class Gateway:
     """Local relay between the sandboxed harness and the model server. It applies the configured sampling
     on Anthropic Messages and OpenAI Responses requests, and
@@ -604,9 +635,10 @@ class Gateway:
         self.lock = threading.Lock()
         self.failures = []  # model replies the server failed or cut off: {"at", "error"}
         self.last_failure = None  # the most recent model call's failure, None once a call succeeds
+        self.waiting = {}  # request id to time it joined the slot queue
         self.upstream = set()  # open connections to the model server, cut by close()
         self.state = None   # job folder file that mirrors the failures, for `progress` while the job runs
-        self.closed = False
+        self.closing = threading.Event()
         up = urllib.parse.urlsplit(ep["base_url"])
         gw = self
 
@@ -635,32 +667,60 @@ class Gateway:
                 # the request at once rather than holding it for the first-token timeout; the job's server
                 # retries then resume the worker once it is back.
                 if model_call and gw.last_failure and not gw.reachable():
-                    gw.record(f"model server unreachable (checked after: {gw.last_failure['error']})"[:300])
+                    gw.record("model server unreachable")
                     try:
                         self.send_error(503, "model server unreachable")
                     except OSError:
                         pass
                     return
+                for attempt in range(cfg["server_retries"] + 1):
+                    if not self.forward(method, body, model_call, attempt < cfg["server_retries"]):
+                        return
+                    # Release the slot before backing off, so other jobs can finish.
+                    if gw.closing.wait(SERVER_RETRY_WAIT) or peer_closed(self.connection):
+                        return
+
+            def forward(self, method, body, model_call, can_retry):
+                """Return True only for a request safe to repeat before responding to the client."""
                 rid, status = secrets.token_hex(8), 0
                 # A request whose harness hung up (killed at a timeout) while it waited for capacity is dropped
                 # rather than sent: the server would generate a reply nobody reads.
-                if model_call and not gw.limiter.acquire(rid, lambda: gw.closed or peer_closed(self.connection)):
+                if model_call and not gw.acquire(rid, self.connection):
                     return
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in Gateway.HOP}
                 headers.update({"x-api-key": ep["api_key"], "Authorization": "Bearer " + ep["api_key"]})
+                if model_call:
+                    headers["Accept-Encoding"] = "identity"
                 conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
                 # Until the reply's first token the server may be loading the model or reading a long prompt;
                 # after it, a silent connection means the server stalled or died without closing it.
-                conn = conn_cls(up.netloc, timeout=cfg["first_token_timeout_seconds"])
+                conn = conn_cls(up.netloc, timeout=min(30, cfg["first_token_timeout_seconds"]))
                 sock, started, generating = None, False, False
+                watch = None
                 try:
                     conn.connect()
                     sock = conn.sock  # kept: http.client drops conn.sock once a reply that closes is underway
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    sock.settimeout(cfg["first_token_timeout_seconds"])
                     with gw.lock:
+                        if gw.closing.is_set():
+                            return
                         gw.upstream.add(sock)
                     conn.request(method, up.path.rstrip("/") + self.path, body=body, headers=headers)
+                    if model_call and ep.get("server") == "omlx":
+                        watch = FirstTokenWatch(ep, cfg["ready_timeout_seconds"], sock)
                     resp = conn.getresponse()
                     status = resp.status
+                    prefix = b""
+                    guard = None
+                    if model_call and status == 400:
+                        prefix = resp.read(8192)
+                        guard = server_omlx.memory_guard(prefix)
+                        if guard:
+                            gw.record(guard, kind="memory_guard")
+                            status = 503  # reduce the adaptive limit
+                            if can_retry:
+                                return True
                     streaming = "event-stream" in (resp.getheader("content-type") or "")
                     if model_call:
                         gw.limiter.response(rid, streaming)
@@ -673,13 +733,16 @@ class Gateway:
                     self.end_headers()
                     started = True
                     tail, ended, error, client_gone = b"", False, None, False
-                    while chunk := resp.read1(65536):
-                        if not generating and b"delta" in chunk:  # first generated content, in either API
+                    while chunk := prefix or resp.read1(65536):
+                        prefix = b""
+                        if not generating and b"delta" in tail + chunk:  # first generated content, in either API
                             generating = True
                             sock.settimeout(cfg["idle_timeout_seconds"])
                             if watching:
                                 gw.limiter.first_token(rid)
                                 watching = False
+                        if watch and (generating or not streaming):
+                            watch.done.set()
                         if model_call and streaming:
                             scan = tail + chunk
                             ended = ended or bool(Gateway.STREAM_END.search(scan))
@@ -694,7 +757,9 @@ class Gateway:
                         except OSError:  # the harness hung up (cancelled or killed): not the server's fault
                             client_gone = True
                             break
-                    if model_call:
+                    if watch and watch.lost:
+                        raise ConnectionError("server idle before the first token")
+                    if model_call and not guard:
                         if status == 429 or status >= 500:
                             error = error or f"HTTP {status}"
                         elif streaming and not ended and not client_gone and status < 400:
@@ -703,18 +768,24 @@ class Gateway:
                         if error:
                             status = 503  # the server ran out of something (memory, slots): lower the limit
                 except (OSError, http.client.HTTPException) as e:
+                    if watch and watch.lost:
+                        e = "server idle before the first token"
                     if isinstance(e, TimeoutError):
                         wait = cfg["idle_timeout_seconds" if generating else "first_token_timeout_seconds"]
                         e = f"no data for {wait} s " + ("mid-reply" if generating else "before the first token")
                     if model_call:
                         gw.record(f"model server: {e}")
                         status = 503
+                        if watch and watch.lost and not started and can_retry:
+                            return True
                     try:  # once the reply has begun, closing the connection cuts the stream; the harness sees that
                         if not started:
                             self.send_error(502, f"model server: {e}")
                     except OSError:
                         pass
                 finally:
+                    if watch:
+                        watch.done.set()
                     with gw.lock:
                         gw.upstream.discard(sock)
                     conn.close()
@@ -734,18 +805,40 @@ class Gateway:
         self.url = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def record(self, error):
+    def acquire(self, rid, client):
+        def queued(start):
+            with self.lock:
+                self.waiting[rid] = start
+                self.save_state()
+
+        try:
+            return self.limiter.acquire(rid, lambda: self.closing.is_set() or peer_closed(client), queued)
+        finally:
+            with self.lock:
+                if self.waiting.pop(rid, None) is not None:
+                    self.save_state()
+
+    def save_state(self):
+        """Publish a consistent progress snapshot while holding the gateway lock."""
+        if self.state:
+            try:
+                tmp = self.state.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"last_failure": self.last_failure, "failures": self.failures,
+                                           "waiting_since": min(self.waiting.values(), default=None)}))
+                tmp.replace(self.state)
+            except OSError:
+                pass
+
+    def record(self, error, kind=None):
         with self.lock:
             if not error and not self.last_failure:
                 return
             self.last_failure = {"at": time.strftime("%H:%M:%S"), "error": error} if error else None
             if error:
+                if kind:
+                    self.last_failure["kind"] = kind
                 self.failures = (self.failures + [self.last_failure])[-20:]
-            if self.state:
-                try:
-                    self.state.write_text(json.dumps({"last_failure": self.last_failure, "failures": self.failures}))
-                except OSError:
-                    pass
+            self.save_state()
 
     def reachable(self):
         """Whether the server answers its model list within the readiness timeout."""
@@ -776,7 +869,7 @@ class Gateway:
     def close(self):
         """Stop serving and cut any request still open to the model server: the job is over, so its reply has
         no reader, and servers that stop generating when the client disconnects (oMLX does) free the slot."""
-        self.closed = True
+        self.closing.set()
         with self.lock:
             open_now = list(self.upstream)
         for sock in open_now:

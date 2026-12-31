@@ -9,9 +9,10 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from subcontract import capacity, core, server_omlx as omlx  # noqa: E402
+from subcontract import capacity, cli, core, server_omlx as omlx  # noqa: E402
 
 GB = 1 << 30
 
@@ -180,15 +181,25 @@ class OrphanedRequests(unittest.TestCase):
         return s
 
     def test_waiting_request_of_a_gone_client_is_dropped(self):
+        job = core.STATE / "jobs" / "queued"
+        job.mkdir(parents=True)
+        (job / "job.json").write_text('{"harness":"claude-code"}')
+        self.gw.state = job / "gateway.json"
         first = self.send()
         time.sleep(0.3)
         second = self.send()  # waits behind the first (limit 1)
         time.sleep(0.3)
+        with patch.object(cli, "emit") as emit:
+            cli.cmd_progress({}, cli.parser().parse_args(["progress", "queued"]))
+            progress = emit.call_args.args[0]
+            self.assertEqual(progress["steps"], 0)
+            self.assertGreater(progress["request_wait_seconds"], 0)
         second.close()
         first.close()  # frees the place; the dropped second must not reach the server
         time.sleep(1.5)
         self.assertEqual(len(self.up.started), 1)
         self.assertEqual(self.gw.limiter.snapshot()["requests_waiting"], 0)
+        self.assertIsNone(json.loads(self.gw.state.read_text())["waiting_since"])
 
     def test_close_cuts_the_open_reply(self):
         conn = self.send()

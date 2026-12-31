@@ -141,6 +141,8 @@ def cmd_run(cfg, args):
                                                        core.build_prompt(task, args.write, args.check, rel)), timeout)
         ever_timed_out = timed_out
         while not stopped and results[-1]["session"]:
+            if (gateway.last_failure or {}).get("kind") == "memory_guard":
+                break  # the gateway already retried the rejected request
             left = timeout + min(timeout, gateway.limiter.waited) - (time.time() - t0)
             nxt = core.next_followup(results[-1]["text"], bool(gateway.last_failure), followups, timed_out, code,
                                      left, cfg, results[-1]["exited"])
@@ -167,12 +169,13 @@ def cmd_run(cfg, args):
         checks = core.run_checks(job, cwd_in_src, args.check, cfg, env, top, network) if args.check else []
         text = wr["text"]
         reported = core.parse_status(text)
+        failure = gateway.last_failure or {}
         server_failed = reported == "unreported" and (
-            gateway.last_failure or re.search(r"API Error: (5\d\d|Connection)|\[Error: ", text[-2000:]))
+            failure or re.search(r"API Error: (5\d\d|Connection)|\[Error: ", text[-2000:]))
         if stopped:
             status = "interface_loop"
         elif server_failed:
-            status = "server_error"
+            status = failure.get("kind", "server_error")
         elif harness_exited and reported == "unreported":
             status = "harness_exit"
         elif timed_out:
@@ -182,7 +185,7 @@ def cmd_run(cfg, args):
         if stopped:
             stop_cause = "interface_loop"
         elif server_failed:
-            stop_cause = "server_error"
+            stop_cause = status
         elif harness_exited and reported == "unreported":
             stop_cause = "harness_exit"
         elif ever_timed_out:
@@ -192,6 +195,8 @@ def cmd_run(cfg, args):
         else:
             stop_cause = "report_requested" if "report" in followups else "reported"
         warnings = []
+        if status == "memory_guard":
+            warnings.append(f"memory_guard: {failure['error']}. Retry alone or lower context_tokens.")
         if kind in core.WRITING_KINDS and not changed:
             warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
         stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
@@ -239,14 +244,15 @@ def cmd_progress(cfg, args):
     job = core.job_dir(args.job)
     h = job_harness(job)
     log = h.transcript(job)
-    if not log:
-        raise Problem("no transcript yet")
-    steps = h.steps(job)
+    steps = h.steps(job) if log else []
     out = {"job": job.name, "harness": h.name, "finished": (job / "result.json").exists(), "steps": len(steps),
-           "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime), "recent": steps[-args.last:]}
+           "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime) if log else None,
+           "recent": steps[-args.last:], "request_wait_seconds": None}
     try:  # written by the job's gateway when a model reply fails; last_failure is None once one succeeds
         gw = json.loads((job / "gateway.json").read_text())
         out.update(server_failures=gw["failures"][-5:], server_failing=gw["last_failure"])
+        if not out["finished"] and gw.get("waiting_since") is not None:
+            out["request_wait_seconds"] = round(max(0, time.time() - gw["waiting_since"]), 1)
     except (OSError, ValueError, KeyError):
         pass
     emit(out)
