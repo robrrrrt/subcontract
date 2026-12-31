@@ -506,7 +506,8 @@ def windows_snapshot(top, src):
     src.mkdir()
     for name in filter(None, files.split("\0")):
         path = top / name
-        if not path.is_relative_to(top) or ".." in Path(name).parts or Path(name).is_reserved():
+        reserved = os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved()
+        if not path.is_relative_to(top) or ".." in Path(name).parts or reserved:
             raise Problem(f"unsupported Windows snapshot path {name!r}")
         current = top
         for component in Path(name).parts:
@@ -1152,9 +1153,12 @@ def collect_changes(job, src, writes_abs):
     names = git("diff", "--cached", "--no-renames", "--name-status", "-z", "HEAD", cwd=src).split("\0")
     changed = [{"status": status, "path": path} for status, path in zip(names[::2], names[1::2])]
     git(*ident, "reset", "-q", cwd=src)
-    violations = [c["path"] for c in changed
-                  if not any((src / c["path"]).resolve() == w or w in (src / c["path"]).resolve().parents
-                             for w in writes_abs)]
+    allowed = [Path(w).resolve() for w in writes_abs]
+    violations = []
+    for change in changed:
+        path = (src / change["path"]).resolve()
+        if not any(path.is_relative_to(w) for w in allowed):
+            violations.append(change["path"])
     return changed, violations, len(patch)
 
 
