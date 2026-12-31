@@ -242,6 +242,9 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
             warnings.append(f"memory_guard: {failure['error']}. Retry alone or lower context_tokens.")
         if kind in core.WRITING_KINDS and not changed:
             warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
+        blocking_warning = bool(warnings)
+        warnings.extend(h.warnings(job))
+        transcript = h.transcript(job)
         stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
         result = {"job": jid, "harness": h.name, "endpoint": ep["name"], "kind": kind, "status": status,
                   "model": model, "skipped": info["skipped"], "seconds": seconds,
@@ -251,6 +254,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
                   "server_failures": gateway.failures,
                   "mcp_calls": gateway.mcp_calls,
                   "exit_code": results[-1]["exit_code"], "harness_exits": exits,
+                  "transcript": str(transcript) if transcript else None,
                   "stopped": stopped, "tool_stats": stats, "tokens": {"input": wr["input"], "output": wr["output"]},
                   "network": network, "allow_hosts": args.allow_host,
                   "web": (gateway.web + h.web_requests(job)) if args.web else None,
@@ -265,7 +269,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
             result["error_tail"] = (job / "worker.err").read_text(errors="replace")[-1500:]
         (job / "result.json").write_text(json.dumps(result, indent=2))
         emit(result)
-        return 0 if status == "completed" and not violations and not warnings \
+        return 0 if status == "completed" and not violations and not blocking_warning \
             and result["checks_passed"] is not False else 1
     finally:
         gateway.close()

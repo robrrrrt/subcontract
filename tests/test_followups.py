@@ -284,6 +284,31 @@ class HarnessExitWithoutResult(unittest.TestCase):
     """Claude Code exited mid-turn and its result file is empty (issue #12): the session and this attempt's
     turns and tokens come from the transcript."""
 
+    def test_consecutive_rejections(self):
+        with tempfile.TemporaryDirectory() as d:
+            job, cc = Path(d), H.ClaudeCode()
+            log = job / "home/claude/projects/p/session.jsonl"
+            log.parent.mkdir(parents=True)
+            events = []
+            for i in range(5):
+                call = {"type": "tool_use", "name": "Read", "input": {f"k{i}": "private"}, "id": str(i)}
+                events.append({"type": "assistant", "timestamp": "2026-12-11T03:35:52Z", "message": {
+                    "id": f"turn{i}", "content": [call], "usage": {"input_tokens": 6, "output_tokens": 2}}})
+                events.append({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": str(i),
+                     "content": "<tool_use_error>InputValidationError</tool_use_error>"}]}})
+            log.write_text("\n".join(map(json.dumps, events)))
+            stats = cc.stats(job, core.DEFAULTS)
+            self.assertIn("5 consecutive", stats["stop"])
+            self.assertEqual(len(stats["rejections"]), 5)
+            self.assertEqual(stats["rejections"][-1], {"tool": "Read", "keys": ["k4"],
+                                                      "class": "bad_arguments", "turn": "turn4"})
+            self.assertNotIn("private", json.dumps(stats))
+            result = cc.result(job, 0, False, started_at=0)
+            self.assertEqual((result["turns"], result["input"], result["output"]), (5, 30, 10))
+            (job / "worker.err").write_text("[claude-code:unrecognized_model] {}")
+            self.assertTrue(cc.warnings(job))
+
     def test_claude_code_salvages_from_transcript(self):
         with tempfile.TemporaryDirectory() as d:
             job, cc = Path(d), H.ClaudeCode()

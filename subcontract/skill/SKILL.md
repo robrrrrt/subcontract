@@ -149,7 +149,8 @@ one run reports as likely invented. That filter was tested on one older model
 only. When findings can be checked, one run is enough.
 
 A job stopped with status `interface_loop` means the model couldn't use the
-tools (wrong names or argument keys repeated); do the work yourself.
+tools repeatedly. Check `tool_stats.rejections` and the saved `transcript`
+before deciding whether another worker could help.
 
 Other commands: `check-harness`, `list`, `show JOB`, `progress JOB` (recent
 steps of a running job, `request_wait_seconds` while queued for a slot,
