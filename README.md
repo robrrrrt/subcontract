@@ -203,6 +203,13 @@ the result's `web` field, and the result says whether the network was on.
 
 ### Config file
 
+Set `endpoint = ["local", "backup"]` above the endpoint tables to try those
+servers in order. `ready` and `run` each choose the first compatible server
+offering the requested model with a free request slot. Their JSON gives
+`endpoint` and the earlier candidates in `skipped` with reasons. A single
+name or explicit `--endpoint` allows queueing on that server. Each probe has
+its own timeout. Jobs stay on the selected endpoint through retries.
+
 Top-level keys set job defaults (harness, timeouts, network, effort), limits
 (`max_concurrent` jobs, `max_requests`, `context_tokens`) and sandbox paths
 (`writable_paths`, `hide_paths`). Endpoints are named tables:

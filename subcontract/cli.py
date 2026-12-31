@@ -20,14 +20,12 @@ from .core import Problem, emit
 
 def cmd_ready(cfg, args):
     sandbox = core.sandbox_tool()
-    ep = core.endpoint(cfg, args.endpoint)
+    ep, out = core.select_endpoint(cfg, args.endpoint, args.model, lambda ep: H.select(cfg, ep, args.harness))
     h, why = H.select(cfg, ep, args.harness)
-    out = core.probe(cfg, ep, args.model or ep["model"])
     out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox)
     core.take_slot(cfg).close()
-    cap = core.limiter(cfg, ep, core.server_max(out)).snapshot()
-    out.update(cap)
-    out["free_slots"] = max(0, min(cfg["max_concurrent"], cap["request_limit"]) - core.busy_slots(cfg))
+    available = out["request_limit"] - out["requests_in_flight"] - out["requests_waiting"]
+    out["free_slots"] = max(0, min(cfg["max_concurrent"] - core.busy_slots(cfg), available))
     out["ready"] = True
     emit(out)
 
@@ -43,7 +41,10 @@ def cmd_run(cfg, args):
     task = args.task or sys.stdin.read()
     if not task.strip():
         raise Problem("empty task: pass it on stdin or with --task")
-    ep = core.endpoint(cfg, args.endpoint)
+    if args.dry_run:
+        ep = core.endpoint(cfg, args.endpoint)
+    else:
+        ep, info = core.select_endpoint(cfg, args.endpoint, args.model, lambda ep: H.select(cfg, ep, args.harness))
     h, why = H.select(cfg, ep, args.harness)
     network = args.network or cfg["network"]
     # --web: the server's search and fetch through the web MCP bridge when the endpoint has them (any harness,
@@ -73,7 +74,6 @@ def cmd_run(cfg, args):
         print(system + "\n----- user prompt -----\n" + user)
         print(f"----- {len(system)} + {len(user)} chars (~{(len(system) + len(user)) // 4} tokens) -----", file=sys.stderr)
         return 0
-    info = core.probe(cfg, ep, model)
     h.verify(cfg)
     server = info.get("server_admin") or {}
     if server and "error" not in server:
@@ -93,7 +93,7 @@ def cmd_run(cfg, args):
     job.mkdir(parents=True)
     gateway.state = job / "gateway.json"
     meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
-            "model": model, "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
+            "model": model, "skipped": info["skipped"], "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
             "web": web_names, "network": network, "effort": cfg["effort"], "timeout": timeout,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
     (job / "task.txt").write_text(task)
@@ -201,7 +201,7 @@ def cmd_run(cfg, args):
             warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
         stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
         result = {"job": jid, "harness": h.name, "endpoint": ep["name"], "kind": kind, "status": status,
-                  "model": model, "seconds": seconds,
+                  "model": model, "skipped": info["skipped"], "seconds": seconds,
                   "capacity_wait_seconds": round(gateway.limiter.waited, 1), "turns": wr["turns"], "stop_cause": stop_cause,
                   "followups": followups, "report_requested": "report" in followups,
                   "server_failures": gateway.failures,

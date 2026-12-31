@@ -3,7 +3,8 @@
 
 harness = "auto"              # auto (match the parent agent), claude-code or codex; --harness overrides
 fallback_harness = "claude-code"  # used by auto when the parent isn't a known harness
-endpoint = "local"            # default endpoint below; --endpoint overrides
+endpoint = "local"            # first configured endpoint by default, or an ordered list of distinct names
+                              # e.g. ["local", "backup"] when both are defined. --endpoint forces one.
 
 timeout_seconds = 1800        # per-job worker limit, 60..14400; --timeout overrides. Time a job's requests
                               # spend waiting for server capacity is added back, up to the same amount again

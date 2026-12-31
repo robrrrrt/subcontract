@@ -130,12 +130,23 @@ def validate(data):
         if ep["server_admin"] and not ep["server"]:
             raise Problem(f"endpoint {name}: server_admin needs server = one of {', '.join(SERVERS)}")
         cfg["endpoints"][name] = ep
-    cfg["endpoint"] = cfg["endpoint"] or next(iter(cfg["endpoints"]))
-    if cfg["endpoint"] not in cfg["endpoints"]:
-        raise Problem(f"config endpoint '{cfg['endpoint']}' is not defined")
+    set_endpoint_order(cfg, data.get("endpoint", next(iter(endpoints))))
     cfg["writable_paths"] = [str(Path(p).expanduser()) for p in cfg["writable_paths"]]
     cfg["hide_paths"] = [str(Path(p).expanduser()) for p in cfg["hide_paths"]]
     return cfg
+
+
+def set_endpoint_order(cfg, value):
+    names = value if isinstance(value, list) else [value]
+    if not names or not all(isinstance(name, str) and name for name in names):
+        raise Problem("config endpoint must be a name or a nonempty list of names")
+    if len(set(names)) != len(names):
+        raise Problem("config endpoint contains duplicate names")
+    for name in names:
+        if name not in cfg["endpoints"]:
+            raise Problem(f"config endpoint '{name}' is not defined")
+    cfg["endpoint_order"] = names
+    cfg["endpoint"] = names[0]
 
 
 def load_config(path=None):
@@ -152,6 +163,30 @@ def endpoint(cfg, name=None):
     if name not in cfg["endpoints"]:
         raise Problem(f"unknown endpoint '{name}'; defined: {', '.join(cfg['endpoints'])}")
     return cfg["endpoints"][name]
+
+
+def select_endpoint(cfg, name=None, model=None, compatible=None):
+    """Probe once per candidate. A single or forced endpoint can still queue at the gateway."""
+    names = [name] if name else cfg["endpoint_order"]
+    skipped = []
+    for candidate in names:
+        ep = endpoint(cfg, candidate)
+        try:
+            if compatible:
+                compatible(ep)
+            info = probe(cfg, ep, model or ep["model"])
+            cap = limiter(cfg, ep, server_max(info)).snapshot()
+            if len(names) > 1 and cap["requests_in_flight"] + cap["requests_waiting"] >= cap["request_limit"]:
+                raise Problem("no-free-slot")
+        except Problem as exc:
+            if len(names) == 1:
+                raise
+            reason = "model-missing" if "not offered" in str(exc) else str(exc)
+            skipped.append({"endpoint": candidate, "reason": reason})
+            continue
+        info.update(cap, endpoint=candidate, skipped=skipped)
+        return ep, info
+    raise Problem("no available endpoint: " + ", ".join(f"{s['endpoint']} ({s['reason']})" for s in skipped))
 
 
 def emit(value):
@@ -182,7 +217,7 @@ def probe(cfg, ep, model):
         models = {m["id"]: m for m in http_json(ep, "/v1/models", t).get("data", [])}
     except urllib.error.HTTPError as e:
         raise Problem("authentication failed" if e.code in (401, 403) else f"/v1/models returned HTTP {e.code}")
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (OSError, ValueError, http.client.HTTPException, KeyError, TypeError, AttributeError) as e:
         raise Problem(f"server unreachable: {getattr(e, 'reason', e)}")
     if model not in models:
         raise Problem(f"model '{model}' not offered; available: {', '.join(sorted(models))}")
@@ -194,7 +229,7 @@ def probe(cfg, ep, model):
         foreign = out["queue"] - out["own_jobs"]
         if foreign > cfg["max_queue"]:
             raise Problem(f"server busy: {foreign} other requests active or waiting (max_queue {cfg['max_queue']})")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException, TypeError, AttributeError):
         pass
     if ep["server_admin"]:  # opt-in: read the server's own settings through its admin API (server_<name>.py)
         adapter = SERVERS[ep["server"]]

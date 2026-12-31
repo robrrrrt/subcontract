@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from subcontract import core, harness as H  # noqa: E402
+from subcontract import cli, core, harness as H  # noqa: E402
 
 _STATE = tempfile.TemporaryDirectory()
 core.STATE = Path(_STATE.name)  # gateways create limiter state; keep tests out of the real state folder
@@ -63,6 +63,46 @@ class Config(unittest.TestCase):
         cfg = config(endpoints={"e": {"base_url": "u", "api_key_env": "SC_TEST_KEY", "model": "m"}})
         self.assertEqual(cfg["endpoints"]["e"]["api_key"], "secret")
         self.assertEqual(cfg["endpoints"]["e"]["apis"], ["anthropic"])
+
+
+class EndpointFallback(unittest.TestCase):
+    def setUp(self):
+        self.endpoints = {name: {"base_url": "http://localhost", "api_key": "k", "model": name}
+                          for name in ("one", "two")}
+
+    def test_order_validation(self):
+        for bad in ([], ["one", "unknown"], [1], ["one", "one"], ""):
+            with self.subTest(bad=bad), self.assertRaises(core.Problem):
+                config(endpoint=bad, endpoints=self.endpoints)
+        cfg = config(endpoint=["two", "one"], endpoints=self.endpoints)
+        self.assertEqual(cfg["endpoint"], "two")
+        self.assertEqual(cfg["endpoint_order"], ["two", "one"])
+
+    @mock.patch.object(core, "probe")
+    def test_ready_uses_first_available_and_forced_endpoint_bypasses_order(self, probe):
+        cfg = config(endpoint=["one", "two"], endpoints=self.endpoints)
+        probe.side_effect = [core.Problem("offline"), {"model": "two"}]
+        with mock.patch.object(cli, "emit") as emit, mock.patch.object(H.ClaudeCode, "version", return_value="v"):
+            cli.cmd_ready(cfg, cli.parser().parse_args(["ready"]))
+            out = emit.call_args.args[0]
+        self.assertEqual(out["endpoint"], "two")
+        self.assertEqual(out["skipped"], [{"endpoint": "one", "reason": "offline"}])
+        probe.reset_mock()
+        probe.side_effect = core.Problem("offline")
+        with self.assertRaisesRegex(core.Problem, "offline"):
+            core.select_endpoint(cfg, "one")
+        probe.assert_called_once_with(cfg, cfg["endpoints"]["one"], "one")
+
+    @mock.patch.object(core, "probe", return_value={})
+    def test_busy_endpoint_skipped_and_model_forwarded(self, probe):
+        cfg = config(endpoint=["one", "two"], endpoints=self.endpoints, max_requests=1)
+        lim = core.limiter(cfg, core.endpoint(cfg))
+        lim.acquire("busy")
+        self.addCleanup(lim.release, "busy")
+        ep, info = core.select_endpoint(cfg, model="override")
+        self.assertEqual(ep["name"], "two")
+        self.assertEqual(info["skipped"][0]["reason"], "no-free-slot")
+        self.assertEqual([call.args[2] for call in probe.call_args_list], ["override", "override"])
 
 
 class Selection(unittest.TestCase):

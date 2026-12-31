@@ -85,7 +85,8 @@ review, so keep both small.
      endpoint when it has `web = true`, e.g. oMLX; the result lists every
      query and URL). `--network` gives the worker and its checks the network,
      for tasks that need LAN services or downloads.
-   - `--endpoint`, `--model`, `--harness` override the config.
+   - `ready` and `run` select the first usable endpoint in the configured
+     list. Use `--endpoint` to force one. `--model` and `--harness` override defaults.
    - `--dry-run` prints the composed prompts and their size without running.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
    unreported/timed_out/server_error/memory_guard/harness_exit/interface_loop/error),
