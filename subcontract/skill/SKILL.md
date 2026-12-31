@@ -54,11 +54,13 @@ review, so keep both small.
   evidence.
 
 ## Workflow
-1. `subcontract ready` (about 3 s, loads nothing; outside your own sandbox if
+1. `subcontract ready --cwd /abs/project` (loads nothing; outside your own sandbox if
    you have one, as for `run`). Exit 0 means go. Nonzero
    prints why (offline, auth, model missing, busy); then just do the work
    yourself without retrying. If it lists `suggestions` (server settings that
    hold workers back), pass them on to the user once; don't act on them.
+   Project defaults live in `.subcontract/config.toml` and its local override
+   `config.local.toml`. Check `config_sources` for the active settings. Flags win.
 2. Start the job in the background so you can keep working meanwhile and pick
    up the result when it ends (Claude Code: Bash with `run_in_background:
    true`; Codex: run it outside your own sandbox, since it needs its own OS sandbox,
@@ -85,7 +87,8 @@ review, so keep both small.
      endpoint when it has `web = true`, e.g. oMLX; the result lists every
      query and URL). `--network` gives the worker and its checks the network,
      for tasks that need LAN services or downloads.
-   - `--endpoint`, `--model`, `--harness` override the config.
+   - `ready` and `run` select the first usable endpoint in the configured
+     list. Use `--endpoint` to force one. `--model` and `--harness` override defaults.
    - `--dry-run` prints the composed prompts and their size without running.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
    unreported/timed_out/server_error/memory_guard/harness_exit/interface_loop/error),

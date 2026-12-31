@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import select
+import shlex
 import shutil
 import socket
 import subprocess
@@ -130,21 +131,90 @@ def validate(data):
         if ep["server_admin"] and not ep["server"]:
             raise Problem(f"endpoint {name}: server_admin needs server = one of {', '.join(SERVERS)}")
         cfg["endpoints"][name] = ep
-    cfg["endpoint"] = cfg["endpoint"] or next(iter(cfg["endpoints"]))
-    if cfg["endpoint"] not in cfg["endpoints"]:
-        raise Problem(f"config endpoint '{cfg['endpoint']}' is not defined")
+    set_endpoint_order(cfg, data.get("endpoint", next(iter(endpoints))))
     cfg["writable_paths"] = [str(Path(p).expanduser()) for p in cfg["writable_paths"]]
     cfg["hide_paths"] = [str(Path(p).expanduser()) for p in cfg["hide_paths"]]
     return cfg
 
 
-def load_config(path=None):
+def set_endpoint_order(cfg, value):
+    names = value if isinstance(value, list) else [value]
+    if not names or not all(isinstance(name, str) and name for name in names):
+        raise Problem("config endpoint must be a name or a nonempty list of names")
+    if len(set(names)) != len(names):
+        raise Problem("config endpoint contains duplicate names")
+    for name in names:
+        if name not in cfg["endpoints"]:
+            raise Problem(f"config endpoint '{name}' is not defined")
+    cfg["endpoint_order"] = names
+    cfg["endpoint"] = names[0]
+
+
+PROJECT_KEYS = {"endpoint", "model", "timeout_seconds", "check_timeout_seconds", "max_concurrent",
+                "effort", "link", "check", "kind"}
+
+
+def project_defaults(path, root, cwd):
+    """Read only job defaults. Repository files cannot supply credentials or sandbox permissions."""
+    if not path.resolve().is_relative_to(root) or not path.is_file():
+        raise Problem(f"{path} must be a regular file inside the project")
+    values = tomllib.loads(path.read_text())
+    refused = values.keys() - PROJECT_KEYS
+    if refused:
+        raise Problem(f"{path}: forbidden project settings: {', '.join(sorted(refused))}")
+    if "kind" in values and values["kind"] not in KINDS:
+        raise Problem(f"{path}: unknown kind")
+    if "model" in values and (not isinstance(values["model"], str) or not values["model"].strip()):
+        raise Problem(f"{path}: model must be a nonempty id")
+    for key in ("link", "check"):
+        items = values.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
+            raise Problem(f"{path}: {key} must be a list of nonempty strings")
+        for item in items:
+            if key == "check" and re.search(r"[;&|<>`$\n]", item):
+                raise Problem(f"{path}: use a simple check command or a project script")
+            words = shlex.split(item) if key == "check" else [item]
+            base = cwd if key == "check" else root
+            for word in words:
+                value = word.partition("=")[2] if "=" in word and key == "check" else word
+                p = Path(value)
+                if (p.is_absolute() or ".." in p.parts or value.startswith("~") or "\n" in value
+                        or not (base / p).resolve().is_relative_to(root)):
+                    raise Problem(f"{path}: {key} paths must stay inside the project")
+    return values
+
+
+def load_config(path=None, cwd=None):
     path = Path(path or CONFIG_PATH)
     try:
         data = tomllib.loads(path.read_text())
     except FileNotFoundError:
         raise Problem(f"missing config {path}; run `subcontract install` to create it")
-    return validate(data)
+    cfg = validate(data)
+    sources = {key: str(path) for key in data.keys() & PROJECT_KEYS}
+    cfg["sources"] = sources
+    if cwd is None:
+        return cfg
+    cwd = Path(cwd).resolve()
+    if not cwd.is_dir():
+        raise Problem(f"cwd {cwd} is not a directory")
+    root = repo_root(cwd).resolve()
+    for name in ("config.toml", "config.local.toml"):
+        project = root / ".subcontract" / name
+        if not project.exists():
+            continue
+        try:
+            values = project_defaults(project, root, cwd)
+        except (ValueError, OSError, RuntimeError) as e:
+            raise Problem(f"{project}: {e}") from e
+        merged = validate({**data, **values})
+        if merged["max_concurrent"] > cfg["max_concurrent"]:
+            raise Problem(f"{project}: max_concurrent may only be lowered")
+        sources.update(dict.fromkeys(values, str(project)))
+        data.update(values)
+        cfg = merged
+    cfg["sources"] = sources
+    return cfg
 
 
 def endpoint(cfg, name=None):
@@ -152,6 +222,30 @@ def endpoint(cfg, name=None):
     if name not in cfg["endpoints"]:
         raise Problem(f"unknown endpoint '{name}'; defined: {', '.join(cfg['endpoints'])}")
     return cfg["endpoints"][name]
+
+
+def select_endpoint(cfg, name=None, model=None, compatible=None):
+    """Probe once per candidate. A single or forced endpoint can still queue at the gateway."""
+    names = [name] if name else cfg["endpoint_order"]
+    skipped = []
+    for candidate in names:
+        ep = endpoint(cfg, candidate)
+        try:
+            if compatible:
+                compatible(ep)
+            info = probe(cfg, ep, model or ep["model"])
+            cap = limiter(cfg, ep, server_max(info)).snapshot()
+            if len(names) > 1 and cap["requests_in_flight"] + cap["requests_waiting"] >= cap["request_limit"]:
+                raise Problem("no-free-slot")
+        except Problem as exc:
+            if len(names) == 1:
+                raise
+            reason = "model-missing" if "not offered" in str(exc) else str(exc)
+            skipped.append({"endpoint": candidate, "reason": reason})
+            continue
+        info.update(cap, endpoint=candidate, skipped=skipped)
+        return ep, info
+    raise Problem("no available endpoint: " + ", ".join(f"{s['endpoint']} ({s['reason']})" for s in skipped))
 
 
 def emit(value):
@@ -182,7 +276,7 @@ def probe(cfg, ep, model):
         models = {m["id"]: m for m in http_json(ep, "/v1/models", t).get("data", [])}
     except urllib.error.HTTPError as e:
         raise Problem("authentication failed" if e.code in (401, 403) else f"/v1/models returned HTTP {e.code}")
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (OSError, ValueError, http.client.HTTPException, KeyError, TypeError, AttributeError) as e:
         raise Problem(f"server unreachable: {getattr(e, 'reason', e)}")
     if model not in models:
         raise Problem(f"model '{model}' not offered; available: {', '.join(sorted(models))}")
@@ -194,7 +288,7 @@ def probe(cfg, ep, model):
         foreign = out["queue"] - out["own_jobs"]
         if foreign > cfg["max_queue"]:
             raise Problem(f"server busy: {foreign} other requests active or waiting (max_queue {cfg['max_queue']})")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException, TypeError, AttributeError):
         pass
     if ep["server_admin"]:  # opt-in: read the server's own settings through its admin API (server_<name>.py)
         adapter = SERVERS[ep["server"]]
@@ -408,9 +502,12 @@ def snapshot(job, cwd, links, cfg):
     exclude.parent.mkdir(parents=True, exist_ok=True)
     for rel in links:
         target = (top / rel).resolve()
+        dest = src / rel
+        if (Path(rel).is_absolute() or ".." in Path(rel).parts or not target.is_relative_to(top.resolve())
+                or not dest.parent.resolve().is_relative_to(src.resolve())):
+            raise Problem(f"--link {rel}: path must stay inside the repository")
         if not target.exists():
             raise Problem(f"--link {rel}: {target} does not exist")
-        dest = src / rel
         if dest.exists() or dest.is_symlink():
             raise Problem(f"--link {rel}: already present in the snapshot")
         dest.parent.mkdir(parents=True, exist_ok=True)

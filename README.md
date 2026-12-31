@@ -203,6 +203,13 @@ the result's `web` field, and the result says whether the network was on.
 
 ### Config file
 
+Set `endpoint = ["local", "backup"]` above the endpoint tables to try those
+servers in order. `ready` and `run` each choose the first compatible server
+offering the requested model with a free request slot. Their JSON gives
+`endpoint` and the earlier candidates in `skipped` with reasons. A single
+name or explicit `--endpoint` allows queueing on that server. Each probe has
+its own timeout. Jobs stay on the selected endpoint through retries.
+
 Top-level keys set job defaults (harness, timeouts, network, effort), limits
 (`max_concurrent` jobs, `max_requests`, `context_tokens`) and sandbox paths
 (`writable_paths`, `hide_paths`). Endpoints are named tables:
@@ -316,6 +323,31 @@ On a Mac, oMLX's memory ceiling follows the GPU limit
 `suggestions`), registered in `SERVERS` in `subcontract/core.py`.
 
 ## How it works
+
+### Project defaults
+
+`ready --cwd DIR` and `run --cwd DIR` look for `.subcontract/config.toml`
+at the Git root, or in DIR outside Git. Shared settings override the user
+config. Add `.subcontract/config.local.toml` to your project's `.gitignore`
+for personal overrides. Flags win, including replacing the whole list of
+checks or links. The result's `config_sources` maps settings to files or flags.
+
+```toml
+endpoint = ["local", "backup"]
+effort = "medium"
+timeout_seconds = 2400
+check_timeout_seconds = 300
+max_concurrent = 2
+link = [".cache"]
+check = ["python3 -m unittest discover -s tests"]
+```
+
+The only other project keys are `model` and `kind`. Endpoint names must
+already exist in the user config. Each file may only lower the concurrency
+limit. Links are relative to the root. Checks run from DIR inside the same
+sandbox as command-line checks. Use simple commands with project-relative
+paths or put complex checks in a project script. Unknown settings, absolute
+paths and parent traversal are rejected.
 
 ### Sandbox
 
