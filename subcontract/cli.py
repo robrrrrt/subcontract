@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, core, harness as H, host_mcp
+from . import __version__, core, harness as H, host_mcp, network as network_rules
 from .core import Problem, emit
 
 
@@ -57,6 +57,8 @@ def cmd_run(cfg, args):
         raise Problem("empty task: pass it on stdin or with --task")
     try:
         allowed = host_mcp.select(cfg.get("mcp", {}), args.mcp)
+        for item in args.allow_host:
+            network_rules.rule(item)
     except ValueError as e:
         raise Problem(str(e)) from e
     if args.dry_run:
@@ -64,7 +66,7 @@ def cmd_run(cfg, args):
     else:
         ep, info = core.select_endpoint(cfg, args.endpoint, args.model, lambda ep: H.select(cfg, ep, args.harness))
     h, why = H.select(cfg, ep, args.harness)
-    network = args.network or cfg["network"]
+    network = args.network or (cfg["network"] and not args.allow_host)
     # --web: the server's search and fetch through the web MCP bridge when the endpoint has them (any harness,
     # network on or off); otherwise the harness's own fetch tool, which needs the worker's network.
     bridge = args.web and ep["web"]
@@ -86,6 +88,8 @@ def cmd_run(cfg, args):
     if kind not in core.WRITING_KINDS and args.write:
         raise Problem(f"--kind {kind} is read-only; drop --write or use change/tests")
     system = core.compose_system(h, kind, cwd, cfg, web_names, network)
+    if args.allow_host:
+        system += "\nUse the HTTP(S) proxy for these additional destinations: " + ", ".join(args.allow_host) + ".\n"
     if allowed:
         system += "\nHost MCP tools available for this task: " + ", ".join(args.mcp) + ".\n"
     if args.dry_run:
@@ -112,7 +116,7 @@ def cmd_run(cfg, args):
         except RuntimeError as e:
             slot.close()
             raise Problem(str(e))
-    gateway = core.Gateway(cfg, ep, core.server_max(info))
+    gateway = core.Gateway(cfg, ep, core.server_max(info), args.allow_host)
     jid = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", args.id or "job")[:40]
     job = core.STATE / "jobs" / jid
     job.mkdir(parents=True)
@@ -120,7 +124,8 @@ def cmd_run(cfg, args):
     meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
             "model": model, "skipped": info["skipped"], "config_sources": cfg.get("sources", {}),
             "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
-            "web": web_names, "mcp": args.mcp, "network": network, "effort": cfg["effort"], "timeout": timeout,
+            "web": web_names, "mcp": args.mcp, "network": network, "allow_hosts": args.allow_host,
+            "effort": cfg["effort"], "timeout": timeout,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
     (job / "task.txt").write_text(task)
     try:
@@ -139,6 +144,8 @@ def cmd_run(cfg, args):
         if server.get("model_context_window"):
             context = min(context, server["model_context_window"])
         env = core.base_env(job, h.env(job, cfg, model, context, gateway))
+        if gateway.proxy:
+            env.update(gateway.proxy.environment())
         system_file = job / "system-prompt.txt"
         system_file.write_text(system)
         if hasattr(h, "prepare"):
@@ -202,7 +209,8 @@ def cmd_run(cfg, args):
             wr[k] = sum(r[k] for r in results)
         seconds = round(time.time() - t0, 1)
         changed, violations, patch_bytes = core.collect_changes(job, src, writes_abs)
-        checks = core.run_checks(job, cwd_in_src, args.check, cfg, env, top, network) if args.check else []
+        checks = core.run_checks(job, cwd_in_src, args.check, cfg, env, top, network,
+                                 gateway if gateway.proxy else None) if args.check else []
         text = wr["text"]
         reported = core.parse_status(text)
         failure = gateway.last_failure or {}
@@ -245,7 +253,8 @@ def cmd_run(cfg, args):
                   "mcp_calls": gateway.mcp_calls,
                   "exit_code": results[-1]["exit_code"], "harness_exits": exits,
                   "stopped": stopped, "tool_stats": stats, "tokens": {"input": wr["input"], "output": wr["output"]},
-                  "network": network, "web": (gateway.web + h.web_requests(job)) if args.web else None,
+                  "network": network, "allow_hosts": args.allow_host,
+                  "web": (gateway.web + h.web_requests(job)) if args.web else None,
                   "sampling": ep["sampling"] or None, "model_load_seconds": load_seconds,
                   "co_author": core.co_author(cfg, ep, model) if changed else None,
                   "changed": changed, "scope_violations": violations,
@@ -343,7 +352,10 @@ def parser():
     p.add_argument("--web", action="store_true",
                    help="give the worker web search and fetch (from the endpoint when it has web = true, else the "
                         "harness's own fetch, which needs --network); queries and URLs are listed in the result")
-    p.add_argument("--network", action="store_true",
+    access = p.add_mutually_exclusive_group()
+    access.add_argument("--allow-host", action="append", default=[], metavar="HOST[:PORT]",
+                        help="allow a name, IP or CIDR through the job HTTP(S) proxy; repeat for more")
+    access.add_argument("--network", action="store_true",
                    help="let the worker and checks use the network (e.g. LAN services); default from config "
                         "network, normally off: only the model server (and --web tools) are reachable")
     p.add_argument("--id", help="short label for the job id")

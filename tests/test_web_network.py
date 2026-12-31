@@ -1,4 +1,5 @@
 import http.server
+import http.client
 import io
 import json
 import shutil
@@ -11,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from subcontract import core, host_mcp, web_mcp_bridge as bridge  # noqa: E402
+from subcontract import core, host_mcp, network, web_mcp_bridge as bridge  # noqa: E402
 
 _STATE = tempfile.TemporaryDirectory()
 core.STATE = Path(_STATE.name)
@@ -173,6 +174,50 @@ for line in sys.stdin:
         self.assertIn("(deny network-outbound)", off)
         self.assertIn('(remote ip "localhost:*")', off)
         self.assertNotIn("network-outbound", on)
+        restricted, _ = core.seatbelt_profile(Path(self.tmp.name), cfg, network=False, port=4321)
+        self.assertIn('localhost:4321', restricted)
+        self.assertNotIn("localhost:*", restricted)
+
+    def test_proxy_grants_and_connect(self):
+        port = self.server.server.server_port
+        proxy = self.gw.proxy = network.Proxy([f"localhost:{port}", "192.0.2.0/24:443", "[::1]:8080"], self.gw.port)
+        self.assertTrue(proxy.permits("192.0.2.42", 443))
+        self.assertFalse(proxy.permits("192.0.2.42", 80))
+        self.assertTrue(proxy.permits("::1", 8080))
+        self.assertFalse(proxy.permits("localhost.example", port))
+        for value in ("*", "example.org:0", "192.0.2.0/33", "http://example.org"):
+            with self.assertRaises(ValueError):
+                network.rule(value)
+        client = http.client.HTTPConnection("127.0.0.1", self.gw.port, timeout=5)
+        self.addCleanup(client.close)
+        client.set_tunnel("localhost", port, {"Proxy-Authorization": proxy.auth})
+        client.request("POST", "/v1/web/search", body=b"{}")
+        self.assertTrue(json.loads(client.getresponse().read())["ok"])
+        self.assertIsNone(self.server.seen[0][1])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bwrap"), "needs bubblewrap")
+    def test_proxy_in_worker_and_checks(self):
+        job = Path(self.tmp.name)
+        port = self.server.server.server_port
+        proxy = self.gw.proxy = network.Proxy([f"localhost:{port}"], self.gw.port)
+        env = core.base_env(job, proxy.environment())
+        cfg = dict(self.cfg, hide_paths=[], writable_paths=[])
+        script = job / "request.py"
+        script.write_text(f"""
+import urllib.request as u
+assert u.urlopen("http://localhost:{port}/v1/web/search", b"{{}}", timeout=3).status == 200
+try:
+    u.urlopen("http://localhost:1", timeout=3)
+except u.HTTPError as error:
+    assert error.code == 403
+else:
+    raise AssertionError("ungranted port")
+""")
+        argv = core.sandbox_argv(job, job, cfg, network=False, gateway=self.gw)
+        subprocess.run(argv + [sys.executable, str(script)], env=env, timeout=20, check=True)
+        check = core.run_checks(job, job, [f"{sys.executable} {script}"], cfg, env, None, False, self.gw)[0]
+        self.assertEqual(check["exit"], 0, check["tail"])
+        self.assertEqual(len(self.server.seen), 2)
 
 
 if __name__ == "__main__":

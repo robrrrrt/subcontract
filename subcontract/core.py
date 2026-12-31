@@ -22,6 +22,7 @@ from pathlib import Path
 
 from . import host_mcp, server_ollama, server_omlx
 from .capacity import Limiter
+from .network import Proxy
 
 HOME = Path.home()
 CONFIG_PATH = Path(os.environ.get("SUBCONTRACT_CONFIG", HOME / ".config/subcontract/config.toml"))
@@ -567,7 +568,8 @@ def sandbox_argv(job, cwd_in_src, cfg, root=None, binary=None, network=True, gat
     netforward.py, which carries that port to the gateway's Unix socket."""
     expose = exposed_dirs(cfg, binary)
     if sandbox_tool() == "seatbelt":
-        return seatbelt_argv(job, cfg, expose, network)
+        port = gateway.port if gateway and gateway.proxy else None
+        return seatbelt_argv(job, cfg, expose, network, port)
     argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     for p in cfg["hide_paths"]:
         if Path(p).is_dir():
@@ -595,7 +597,7 @@ def sandbox_argv(job, cwd_in_src, cfg, root=None, binary=None, network=True, gat
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 
-def seatbelt_profile(job, cfg, expose=(), network=True):
+def seatbelt_profile(job, cfg, expose=(), network=True, port=None):
     """macOS Seatbelt profile and its parameters: writes only to the job folder, writable_paths, the per-user
     Darwin temp folder and terminal devices; hide_paths unreadable. Paths are passed as -D parameters, so
     they need no quoting inside the profile."""
@@ -622,13 +624,13 @@ def seatbelt_profile(job, cfg, expose=(), network=True):
         ' (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))',
         # network off: the host only (the gateway, local test servers) and local Unix sockets
         *([] if network else ['(deny network-outbound)',
-                              '(allow network-outbound (remote ip "localhost:*") (remote unix-socket))']),
+                              f'(allow network-outbound (remote ip "localhost:{port or "*"}") (remote unix-socket))']),
     ])
     return profile, params
 
 
-def seatbelt_argv(job, cfg, expose=(), network=True):
-    profile, params = seatbelt_profile(job, cfg, expose, network)
+def seatbelt_argv(job, cfg, expose=(), network=True, port=None):
+    profile, params = seatbelt_profile(job, cfg, expose, network, port)
     argv = [SANDBOX_EXEC, "-p", profile]
     for k, v in params.items():
         argv += ["-D", f"{k}={v}"]
@@ -727,7 +729,7 @@ class Gateway:
     STREAM_ERROR = re.compile(rb"(?m)^event: ?error\b|\"type\": ?\"response\.failed\"|\\n\\n\[Error: ")
     ERROR_MESSAGE = re.compile(rb'\[Error: ((?:[^"\\\]]|\\.){1,300})|"message": ?"((?:[^"\\]|\\.){1,300})"')
 
-    def __init__(self, cfg, ep, known=None):
+    def __init__(self, cfg, ep, known=None, allow_hosts=()):
         self.token = secrets.token_hex(24)
         self.cfg, self.ep = cfg, ep
         self.limiter = limiter(cfg, ep, known)
@@ -750,6 +752,15 @@ class Gateway:
                 pass
 
             def relay(self, method):
+                if method == "CONNECT" or self.path.startswith(("http://", "https://")):
+                    if gw.proxy:
+                        gw.proxy.handle(self)
+                    else:
+                        self.send_error(403)
+                    return
+                if method not in ("POST", "GET"):
+                    self.send_error(405)
+                    return
                 if self.headers.get("x-api-key") != gw.token and self.headers.get("Authorization") != "Bearer " + gw.token:
                     self.send_error(403)
                     return
@@ -933,10 +944,16 @@ class Gateway:
             def do_GET(self):
                 self.relay("GET")
 
+            def do_CONNECT(self):
+                self.relay(self.command)
+
+            do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_CONNECT
+
         self.handler = Handler
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_port
+        self.proxy = Proxy(allow_hosts, self.port) if allow_hosts else None
         self.url = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -1056,12 +1073,12 @@ def apply_sampling(body, ep):
 
 # ---------------------------------------------------------------- results
 
-def run_checks(job, cwd_in_src, checks, cfg, env, root, network=True):
+def run_checks(job, cwd_in_src, checks, cfg, env, root, network=True, gateway=None):
     results = []
     for i, check in enumerate(checks):
         log = job / f"check-{i}.log"
         with log.open("w") as out:
-            argv = sandbox_argv(job, cwd_in_src, cfg, root, network=network) + ["bash", "-c", check]
+            argv = sandbox_argv(job, cwd_in_src, cfg, root, network=network, gateway=gateway) + ["bash", "-c", check]
             t0 = time.time()
             code, timed_out, _ = run_limited(argv, env, cwd_in_src, cfg["check_timeout_seconds"], out, subprocess.STDOUT)
         tail = log.read_text(errors="replace")[-1500:]
