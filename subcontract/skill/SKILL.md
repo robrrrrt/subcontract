@@ -136,6 +136,14 @@ two parallel copies ran out of 30 minutes; your speeds will differ. Give broad r
 Parallel jobs share the server, so each runs slower; size the timeout for the
 whole batch.
 
+## Hand off a defective result
+Use `run --after JOB --model MODEL --defect note.txt --evidence log.txt`
+with a new brief, write scope and checks. State the defect and evidence.
+Leave the fix to the worker. Repeat `--evidence` for additional sanitized
+files. The worker sees copies. Add `--fresh` if the earlier work is unusable.
+Both modes start from the earlier baseline. Review and apply the final
+combined patch once. Use `list` to follow the chain via `follows` and `step`.
+
 ## Run jobs in parallel
 The server batches concurrent requests, so parallel jobs take far less total
 time than running them one after another. Split larger work into independent

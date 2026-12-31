@@ -337,6 +337,67 @@ class Codex(unittest.TestCase):
 
 
 class SnapshotAndApply(unittest.TestCase):
+    def test_handoff_reuses_original_dirty_base(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(core, "STATE", Path(d)):
+            top = Path(d) / "project"
+            top.mkdir()
+            core.git("init", "-q", cwd=top)
+            file = top / "file"
+            file.write_text("base\n")
+            core.git("add", ".", cwd=top)
+            core.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base", cwd=top)
+            file.write_text("dirty\n")
+            (top / "extra").write_text("untracked")
+            original = core.STATE / "jobs/first"
+            original.mkdir(parents=True)
+            _, src = core.snapshot(original, top, [], config())
+            meta = {"root": str(top), "cwd": str(top), "baseline": core.git("rev-parse", "HEAD", cwd=src).strip()}
+            (original / "job.json").write_text(json.dumps(meta))
+            (src / "file").write_text("bad\n")
+            core.collect_changes(original, src, [src])
+            with self.assertRaisesRegex(core.Problem, "finished"):
+                core.previous_job("first")
+            (original / "result.json").write_text("{}")
+            (src / "file").write_text("later check output")
+            (top / "extra").write_text("newer")
+            for fresh, expected in [(True, "dirty\n"), (False, "bad\n")]:
+                job = original.parent / str(fresh)
+                job.mkdir()
+                _, child = core.follow_snapshot(job, *core.previous_job("first"), fresh, [])
+                self.assertEqual((child / "file").read_text(), expected)
+                self.assertEqual((child / "extra").read_text(), "untracked")
+                self.assertEqual(file.read_text(), "dirty\n")
+                self.assertEqual((job / "previous.patch").exists(), not fresh)
+            original.rename(original.parent / "moved")
+            (child / "file").write_text("correct\n")
+            changes, violations, _ = core.collect_changes(job, child, [child])
+            (job / "job.json").write_text(json.dumps(meta))
+            (job / "result.json").write_text(json.dumps({"scope_violations": violations, "changed": changes}))
+            core.apply_patch(job)
+            self.assertEqual(file.read_text(), "correct\n")
+
+    def test_handoff_flags_and_prompt(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(core, "STATE", Path(d)):
+            path = Path(d)
+            for flags in [["--fresh"], ["--defect", "x"], ["--evidence", "y"]]:
+                with self.assertRaisesRegex(core.Problem, "require --after"):
+                    cli.job_config(cli.parser().parse_args(["run", *flags]))
+            prior = path / "jobs/first"
+            (prior / "src/.git").mkdir(parents=True)
+            (prior / "job.json").write_text(json.dumps({"root": d, "cwd": d}))
+            (prior / "result.json").write_text("{}")
+            (path / "note").write_text("wrong output")
+            (path / "log").write_text("expected 42")
+            opts = ["run", "--after", "first", "--fresh", "--defect", str(path / "note"),
+                    "--evidence", str(path / "log"), "--dry-run", "--task", "try again"]
+            with mock.patch.object(core, "load_config", return_value=config()), mock.patch("builtins.print") as output:
+                self.assertEqual(cli.main(opts), 0)
+                prompt = output.call_args_list[1].args[0]
+                self.assertIn("discarded", prompt)
+                self.assertIn("wrong output", prompt)
+                self.assertIn("evidence/0-log", prompt)
+                self.assertFalse((path / "evidence").exists())
+
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as state:
             old = core.STATE

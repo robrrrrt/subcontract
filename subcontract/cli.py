@@ -20,6 +20,16 @@ from .core import Problem, emit
 
 
 def job_config(args):
+    if args.cmd == "run":
+        if args.after:
+            args.previous, args.previous_meta = core.previous_job(args.after)
+            original = args.previous_meta["cwd"]
+            if args.cwd and Path(args.cwd).resolve() != Path(original):
+                raise Problem("--after requires the original working directory")
+            args.cwd = original
+        elif args.fresh or args.defect or args.evidence:
+            raise Problem("--fresh, --defect and --evidence require --after")
+        args.cwd = args.cwd or "."
     cfg = core.load_config(cwd=args.cwd)
     for key, flag in (("endpoint", "endpoint"), ("model", "model"), ("timeout_seconds", "timeout"),
                       ("link", "link"), ("check", "check"), ("kind", "kind")):
@@ -81,6 +91,38 @@ def cmd_run(cfg, args):
         return run_job(cfg, args, task, allowed, cwd, kind, timeout, slot)
 
 
+def handoff(args, job=None):
+    if not args.after:
+        return ""
+    lines = ["", "", "## Previous attempt", f"Job {args.previous.name}"]
+    if args.fresh:
+        lines.append("The previous attempt was discarded. Start from the original baseline.")
+    elif (args.previous / "changes.patch").is_file() and (args.previous / "changes.patch").stat().st_size:
+        diff = job / "previous.patch" if job else args.previous / "changes.patch"
+        lines.append(f"The previous attempt is applied. Review its diff in {diff}.")
+    else:
+        lines.append("The previous attempt produced no patch.")
+    try:
+        if args.defect:
+            defect = Path(args.defect).read_text()
+            if job:
+                (job / "defect.txt").write_text(defect)
+            lines.extend(["Defect reported by the parent:", defect])
+        for i, path in enumerate(args.evidence):
+            source = Path(path)
+            if not source.is_file():
+                raise Problem(f"--evidence needs a file: {source}")
+            dest = Path("evidence") / f"{i}-{source.name}"
+            if job:
+                dest = job / dest
+                dest.parent.mkdir(exist_ok=True)
+                shutil.copyfile(source, dest)
+            lines.append(f"Evidence: {dest}")
+    except (OSError, UnicodeError) as exc:
+        raise Problem(f"cannot prepare handoff: {exc}") from exc
+    return "\n".join(lines)
+
+
 def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
     words = len(task.split())
     limit = cfg["brief_warn_words"]
@@ -112,7 +154,7 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
     if allowed:
         system += "\nHost MCP tools available for this task: " + ", ".join(args.mcp) + ".\n"
     if args.dry_run:
-        user = core.build_prompt(task, args.write, args.check, Path("."))
+        user = core.build_prompt(task + handoff(args), args.write, args.check, Path("."))
         print(f"[harness {h.name} ({why}), endpoint {ep['name']}, model {model}]")
         print(system + "\n----- user prompt -----\n" + user)
         print(json.dumps({"brief_words": words, "warnings": advisory}), file=sys.stderr)
@@ -127,7 +169,16 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
     gateway = core.Gateway(cfg, ep, core.server_max(info), args.allow_host)
     jid = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", args.id or "job")[:40]
     job = core.STATE / "jobs" / jid
-    job.mkdir(parents=True)
+    label = jid
+    suffix = 1
+    while True:
+        try:
+            job.mkdir(parents=True)
+            break
+        except FileExistsError:
+            suffix += 1
+            jid = f"{label}-{suffix}"
+            job = core.STATE / "jobs" / jid
     gateway.state = job / "gateway.json"
     meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
             "model": model, "skipped": info["skipped"], "config_sources": cfg.get("sources", {}),
@@ -135,13 +186,25 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
             "web": web_names, "mcp": args.mcp, "network": network, "allow_hosts": args.allow_host,
             "effort": cfg["effort"], "timeout": timeout,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
-    (job / "task.txt").write_text(task)
+    lineage = {"follows": args.previous.name if args.after else None,
+               "step": "fresh" if args.fresh else "fix" if args.after else "first",
+               "defect": str(job / "defect.txt") if args.defect else None}
+    meta.update(lineage)
     try:
+        (job / "task.txt").write_text(task)
+        task += handoff(args, job)
         with (core.STATE / "snapshot.lock").open("w") as lk:  # git stash create races on one repo
             fcntl.flock(lk, fcntl.LOCK_EX)
-            top, src = core.snapshot(job, cwd, args.link, cfg)
+            if args.after:
+                top, src = core.follow_snapshot(job, args.previous, args.previous_meta, args.fresh, args.link)
+            else:
+                top, src = core.snapshot(job, cwd, args.link, cfg)
+        inherited = (job / "previous.patch").read_bytes() if (job / "previous.patch").exists() else None
+        meta["baseline"] = core.git("rev-parse", "HEAD", cwd=src).strip()
         rel = cwd.relative_to(top)
         cwd_in_src = src / rel
+        if not cwd_in_src.is_dir() or not cwd_in_src.resolve().is_relative_to(src.resolve()):
+            raise Problem("working directory missing or outside the snapshot")
         meta.update(root=str(top), snapshot=str(src), worker_cwd=str(cwd_in_src))
         (job / "job.json").write_text(json.dumps(meta, indent=2))
         writes_abs = [(cwd_in_src / w).resolve() for w in args.write]
@@ -249,14 +312,17 @@ def run_job(cfg, args, task, allowed, cwd, kind, timeout, slot):
         warnings = []
         if status == "memory_guard":
             warnings.append(f"memory_guard: {failure['error']}. Retry alone or lower context_tokens.")
-        if kind in core.WRITING_KINDS and not changed:
-            warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
+        if kind in core.WRITING_KINDS:
+            if not changed:
+                warnings.append("no_changes: a change task produced no changes; its checks ran on the unchanged tree")
+            elif inherited is not None and (job / "changes.patch").read_bytes() == inherited:
+                warnings.append("no_changes: the worker left the inherited patch unchanged")
         blocking_warning = bool(warnings)
         warnings.extend(advisory)
         warnings.extend(h.warnings(job))
         transcript = h.transcript(job)
         stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
-        result = {"job": jid, "harness": h.name, "endpoint": ep["name"], "kind": kind, "status": status,
+        result = {**lineage, "job": jid, "harness": h.name, "endpoint": ep["name"], "kind": kind, "status": status,
                   "model": model, "skipped": info["skipped"], "seconds": seconds,
                   "config_sources": meta["config_sources"],
                   "capacity_wait_seconds": round(gateway.limiter.waited, 1), "turns": wr["turns"], "stop_cause": stop_cause,
@@ -326,8 +392,11 @@ def cmd_list(cfg, args):
     jobs = core.STATE / "jobs"
     for job in sorted(jobs.glob("*")) if jobs.exists() else []:
         r = json.loads((job / "result.json").read_text()) if (job / "result.json").exists() else {}
+        if not r and (job / "job.json").exists():
+            r = json.loads((job / "job.json").read_text())
         rows.append({"job": job.name, "harness": r.get("harness"), "status": r.get("status", "running or interrupted"),
-                     "seconds": r.get("seconds"), "changed": len(r.get("changed", []))})
+                     "model": r.get("model"), "step": r.get("step", "first"), "follows": r.get("follows"),
+                     "patch_bytes": r.get("patch_bytes"), "seconds": r.get("seconds"), "changed": len(r.get("changed", []))})
     emit(rows)
 
 
@@ -350,7 +419,12 @@ def parser():
     p.add_argument("--endpoint")
     p.add_argument("--harness", choices=core.HARNESS_CHOICES, help=harness_help)
     p = sub.add_parser("run", help="run one task (stdin) in a sandboxed snapshot; prints result JSON")
-    p.add_argument("--cwd", default=".", help="working directory for the task (default: current)")
+    p.add_argument("--cwd", help="working directory (default: original job with --after, otherwise current)")
+    p.add_argument("--after", metavar="JOB", help="start with a finished job's baseline and patch")
+    p.add_argument("--fresh", action="store_true", help="discard the previous patch with --after")
+    p.add_argument("--defect", metavar="FILE", help="read the parent's defect statement for --after")
+    p.add_argument("--evidence", action="append", default=[], metavar="FILE",
+                   help="copy an evidence file into the follow-up job, outside the patch (repeatable)")
     p.add_argument("--write", action="append", default=[], metavar="PATH",
                    help="path (relative to --cwd) the worker may change; repeat; none = read-only")
     p.add_argument("--check", action="append", metavar="CMD",

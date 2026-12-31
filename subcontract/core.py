@@ -534,6 +534,14 @@ def snapshot(job, cwd, links, cfg):
             raise Problem(f"{cwd} is {size} MB, over snapshot_max_mb {cfg['snapshot_max_mb']}")
         shutil.copytree(cwd, src, symlinks=True)
         git("init", "-q", cwd=src)
+    add_links(top, src, links)
+    ident = ["-c", "user.name=subcontract", "-c", "user.email=worker@localhost"]
+    git("add", "-A", cwd=src)
+    git(*ident, "commit", "-q", "--allow-empty", "--no-verify", "-m", "baseline", cwd=src)
+    return top, src
+
+
+def add_links(top, src, links):
     exclude = src / ".git/info/exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     for rel in links:
@@ -550,9 +558,35 @@ def snapshot(job, cwd, links, cfg):
         dest.symlink_to(target)
         with exclude.open("a") as f:
             f.write("/" + rel.strip("/") + "\n")
-    ident = ["-c", "user.name=subcontract", "-c", "user.email=worker@localhost"]
-    git("add", "-A", cwd=src)
-    git(*ident, "commit", "-q", "--allow-empty", "--no-verify", "-m", "baseline", cwd=src)
+
+
+def previous_job(jid):
+    job = job_dir(jid)
+    try:
+        meta = json.loads((job / "job.json").read_text())
+        if not (job / "result.json").is_file() or not (job / "src/.git").is_dir():
+            raise Problem(f"job {job.name} needs a finished result and snapshot")
+        if not Path(meta["cwd"]).is_relative_to(meta["root"]):
+            raise Problem(f"invalid working directory in job {job.name}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Problem(f"cannot read job {job.name}: {exc}") from exc
+    return job, meta
+
+
+def follow_snapshot(job, previous, meta, fresh, links):
+    """Copy just the baseline commit. A child must survive cleaning the original job."""
+    src, top = job / "src", Path(meta["root"])
+    git("clone", "-q", "--no-local", "--depth=1", "--no-tags", str(previous / "src"), str(src), cwd=job)
+    if meta.get("baseline") and git("rev-parse", "HEAD", cwd=src).strip() != meta["baseline"]:
+        raise Problem(f"baseline changed in {previous.name}")
+    patch = previous / "changes.patch"
+    if not fresh:
+        if not patch.is_file():
+            raise Problem(f"missing patch in {previous.name}")
+        if patch.stat().st_size:
+            shutil.copyfile(patch, job / "previous.patch")
+            git("apply", "--whitespace=nowarn", str((job / "previous.patch").resolve()), cwd=src)
+    add_links(top, src, links)
     return top, src
 
 
@@ -1129,7 +1163,7 @@ def collect_changes(job, src, writes_abs):
     violations = [c["path"] for c in changed
                   if not any((src / c["path"]).resolve() == w or w in (src / c["path"]).resolve().parents
                              for w in writes_abs)]
-    return changed, violations, len(patch)
+    return changed, violations, (job / "changes.patch").stat().st_size
 
 
 def job_dir(jid):
