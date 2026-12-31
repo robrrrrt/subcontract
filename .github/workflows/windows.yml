@@ -9,6 +9,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.11", "3.13"]
     env:
@@ -34,15 +35,18 @@ jobs:
           subcontract uninstall
       - name: State, snapshots, patches and installation
         run: python -m unittest discover -s tests -k StateLocks -k SnapshotAndApply -k InstallRoundTrip -k LimiterLogic
-      - name: Identify WSL2 test capability
-        if: matrix.python == '3.13'
+      - name: Test disposable AppContainer
+        run: python -m unittest discover -s tests -k AppContainer -v
+      - name: Check WSL2 on a disposable hosted machine
+        if: always() && !cancelled() && matrix.python == '3.13'
         shell: pwsh
         run: |
-          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
-          Get-CimInstance Win32_Processor | Select-Object VirtualizationFirmwareEnabled,VMMonitorModeExtensions
-          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object State
-          if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-            wsl.exe --status
-            wsl.exe --list --verbose
-          }
-          exit 0
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,OSArchitecture
+          Get-CimInstance Win32_Processor | Format-List VirtualizationFirmwareEnabled,VMMonitorModeExtensions
+          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Format-List State
+          wsl.exe --status
+          wsl.exe --install -d Debian --web-download --no-launch
+          wsl.exe --list --verbose
+          wsl.exe -d Debian -u root -- bash -ec 'apt-get update -qq && apt-get install -y -qq python3 git bubblewrap && useradd -m -s /bin/bash fixture'
+          wsl.exe -d Debian -u fixture -- bash -ec 'mkdir -p ~/src && cp -r subcontract tests ~/src/ && cd ~/src && uname -r && python3 -m unittest discover -s tests -k WSL -v'
