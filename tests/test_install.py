@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,10 +18,20 @@ class InstallRoundTrip(unittest.TestCase):
                 install.install()
                 install.install()
                 self.assertTrue(all((l / "SKILL.md").is_file() for l in links))
-                self.assertEqual((home / ".config/subcontract/config.toml").stat().st_mode & 0o777, 0o600)
+                if os.name != "nt":
+                    self.assertEqual((home / ".config/subcontract/config.toml").stat().st_mode & 0o777, 0o600)
                 install.uninstall()
-            self.assertFalse(any(l.is_symlink() for l in links))
+            self.assertFalse(any(l.exists() or l.is_symlink() for l in links))
             self.assertTrue((home / ".config/subcontract/config.toml").exists())
+
+    def test_managed_copy_preserves_edits(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print"):
+            directory = Path(d) / "skill"
+            install.managed_skill(directory)
+            (directory / "SKILL.md").write_text("personal")
+            install.managed_skill(directory)
+            install.managed_skill(directory, remove=True)
+            self.assertEqual((directory / "SKILL.md").read_text(), "personal")
 
 
 if __name__ == "__main__":

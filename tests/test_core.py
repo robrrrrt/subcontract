@@ -276,6 +276,28 @@ class Codex(unittest.TestCase):
 
 
 class SnapshotAndApply(unittest.TestCase):
+    def test_binary_patch_unicode_paths_and_both_sides_of_rename(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, job = Path(d) / "folder ü", Path(d) / "job"
+            root.mkdir()
+            job.mkdir()
+            old, new = "file ü.bin", "moved ü.bin"
+            (root / old).write_bytes(b"\x00\xff\r\n")
+            (root / "line.txt").write_bytes(b"first\r\n")
+            _, src = core.snapshot(job, root, [], config())
+            (src / old).rename(src / new)
+            (src / "line.txt").write_bytes(b"second\r\n")
+            changed, violations, size = core.collect_changes(job, src, [src / new, src / "line.txt"])
+            self.assertEqual(violations, [old])
+            self.assertEqual(size, (job / "changes.patch").stat().st_size)
+            (job / "job.json").write_text(json.dumps({"root": str(root)}))
+            (job / "result.json").write_text(json.dumps({"scope_violations": violations, "changed": changed}))
+            core.apply_patch(job, force=True)
+            self.assertEqual((root / new).read_bytes(), b"\x00\xff\r\n")
+            self.assertEqual((root / "line.txt").read_bytes(), b"second\r\n")
+            with self.assertRaisesRegex(core.Problem, "no longer applies"):
+                core.apply_patch(job, force=True)
+
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as state:
             old = core.STATE

@@ -4,7 +4,6 @@ The worker (Claude Code or Codex CLI) edits a private snapshot inside the OS san
 bubblewrap on Linux); the host is read-only to it. The parent reviews the returned patch and applies it with `apply`.
 Setup: `subcontract install`. Configuration: ~/.config/subcontract/config.toml."""
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -16,6 +15,7 @@ from pathlib import Path
 
 from . import __version__, core, harness as H, host_mcp, network as network_rules
 from .core import Problem, emit
+from .platform_io import lock
 
 
 def job_config(args):
@@ -50,6 +50,8 @@ def cmd_check(cfg, args):
 
 
 def cmd_run(cfg, args):
+    if not args.dry_run:
+        core.sandbox_tool()
     if os.environ.get(core.ACTIVE_ENV) == "1":
         raise Problem("refusing to start a worker from inside a worker")
     task = args.task or sys.stdin.read()
@@ -129,8 +131,8 @@ def cmd_run(cfg, args):
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
     (job / "task.txt").write_text(task)
     try:
-        with (core.STATE / "snapshot.lock").open("w") as lk:  # git stash create races on one repo
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with (core.STATE / "snapshot.lock").open("a") as lk:  # git stash create races on one repo
+            lock(lk)
             top, src = core.snapshot(job, cwd, args.link, cfg)
         rel = cwd.relative_to(top)
         cwd_in_src = src / rel
@@ -164,8 +166,8 @@ def cmd_run(cfg, args):
         if bridges:
             h.add_mcp(job, bridges)
         sandbox = core.sandbox_argv(job, cwd_in_src, cfg, top, h.binary, network, gateway)
-        exe = core.harness_command(cfg, h.binary)
-        boxed = lambda cmd: sandbox + ([exe] + cmd[1:] if cmd[0] == h.binary else cmd)  # noqa: E731
+        def boxed(cmd):
+            return sandbox + (h.command(cfg, cmd[1:]) if cmd[0] == h.binary else cmd)
         t0 = time.time()
         results, followups = [], []
 
@@ -280,7 +282,7 @@ def job_harness(job):
 def cmd_show(cfg, args):
     job = core.job_dir(args.job)
     if args.diff:
-        sys.stdout.write((job / "changes.patch").read_text())
+        sys.stdout.buffer.write((job / "changes.patch").read_bytes())
     else:
         emit(json.loads((job / "result.json").read_text()) if (job / "result.json").exists()
              else {"job": job.name, "status": "running or interrupted", **json.loads((job / "job.json").read_text())})

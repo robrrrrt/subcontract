@@ -21,10 +21,10 @@ Requests from clients outside subcontract aren't seen, so the limit is the capac
 State lives in one JSON file per endpoint under an flock, shared by all jobs and sessions.
 """
 import contextlib
-import fcntl
 import json
-import os
 import time
+
+from .platform_io import alive, lock, private_directory, process_identity
 
 HANDOFF = 0.75      # seconds between a request ending and a queued one's first token
 MIN_WAIT = 2.0      # shorter first-token waits are ordinary prefill
@@ -32,16 +32,6 @@ EVIDENCE = 2        # handoffs needed before lowering (one 429/503 is enough)
 WINDOW = 900        # seconds a handoff observation stays relevant
 POLL = 0.25
 MIN_PROBE = 30      # shortest wait between upward probes, seconds
-
-
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def peak_overlap(spans, lo, hi):
@@ -58,13 +48,13 @@ class Limiter:
         self.ceiling, self.pinned, self.probe, self.known = ceiling, pinned, probe_seconds, known
         self.clock = clock
         self.waited = 0.0   # seconds this process's requests spent waiting for capacity (here or at the server)
-        state_dir.mkdir(parents=True, exist_ok=True)
+        private_directory(state_dir)
 
     # ------------------------------------------------------------ state
     @contextlib.contextmanager
     def _state(self):
         with self.lock_path.open("a") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+            lock(lk)
             try:
                 s = json.loads(self.path.read_text())
             except (FileNotFoundError, ValueError):
@@ -79,8 +69,8 @@ class Limiter:
             s.setdefault("probe", self.probe)   # current wait before the next upward probe
             s.setdefault("step", 1)             # current size of an upward probe
             now = self.clock()
-            s["inflight"] = {k: v for k, v in s["inflight"].items() if _alive(v["pid"])}
-            s["waiting"] = {k: v for k, v in s["waiting"].items() if _alive(v)}
+            s["inflight"] = {k: v for k, v in s["inflight"].items() if alive(v["pid"])}
+            s["waiting"] = {k: v for k, v in s["waiting"].items() if alive(v)}
             s["ended"] = [e for e in s["ended"] if isinstance(e, list) and now - e[1] < 3600][-256:]
             s["evidence"] = [e for e in s["evidence"] if now - e["t"] < WINDOW]
             if self.known and s.get("server_max") != self.known:
@@ -101,6 +91,7 @@ class Limiter:
     def acquire(self, rid, cancelled=None, on_wait=None):
         """Wait for a free place; False if `cancelled()` turns true first (the client went away)."""
         start = self.clock()
+        pid = process_identity()
         while True:
             if cancelled and cancelled():
                 with self._state() as s:
@@ -112,7 +103,6 @@ class Limiter:
                 # Each job has its own gateway process. Preserve arrival order within a job
                 # and move its remaining requests behind the other jobs after each grant.
                 waiting = s["waiting"]
-                pid = os.getpid()
                 waiting[rid] = pid
                 if len(s["inflight"]) < s["limit"]:
                     for key in list(waiting):

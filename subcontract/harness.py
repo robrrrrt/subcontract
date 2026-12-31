@@ -3,11 +3,13 @@ resume it for a report, and read its transcript. Everything else lives in core."
 import datetime
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
-from .core import STATE, Problem, run_limited
+from .core import STATE, Problem, harness_command, run_limited
+from .platform_io import private_directory
 
 INTERFACE_ERRORS = {"No such tool available": "unknown_tool", "InputValidationError": "bad_arguments"}
 
@@ -36,6 +38,26 @@ class Harness:
     rule_files = ()      # instruction files the harness loads itself from the project
     parent_env = ()      # environment variables that show the parent agent is this harness
 
+    def command(self, cfg, args):
+        """Use the native executable or the npm package entry point without cmd.exe parsing."""
+        if os.name != "nt":
+            return [harness_command(cfg, self.binary), *args]
+        found = shutil.which(self.binary + ".exe") or shutil.which(self.binary + ".cmd")
+        if not found:
+            raise Problem(f"{self.binary} CLI not on PATH")
+        if found.lower().endswith(".exe"):
+            return [found, *args]
+        package = Path(found).parent / "node_modules" / self.npm_package
+        try:
+            entry = json.loads((package / "package.json").read_text(encoding="utf-8"))["bin"]
+            script = package / (entry[self.binary] if isinstance(entry, dict) else entry)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise Problem(f"cannot resolve npm shim for {self.binary}") from exc
+        node = shutil.which("node.exe")
+        if not node or not script.is_file():
+            raise Problem(f"missing Node.js or entry point for {self.binary}")
+        return [node, str(script), *args]
+
     def tool_text(self, web):
         raise NotImplementedError
 
@@ -45,7 +67,8 @@ class Harness:
 
     def version(self):
         try:
-            return subprocess.run([self.binary, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+            return subprocess.run(self.command({"hide_paths": []}, ["--version"]), capture_output=True,
+                                  text=True, timeout=30).stdout.strip()
         except FileNotFoundError:
             raise Problem(f"{self.binary} CLI not on PATH")
 
@@ -56,6 +79,7 @@ class Harness:
 # ---------------------------------------------------------------- Claude Code
 
 class ClaudeCode(Harness):
+    npm_package = "@anthropic-ai/claude-code"
     name, binary, api = "claude-code", "claude", "anthropic"
     # Claude Code's standard coding set. WebSearch is left out: it needs a server-side search that local model servers lack (it returns no results).
     tools = ["Agent", "Bash", "Edit", "Glob", "Grep", "Read", "Write"]
@@ -223,7 +247,7 @@ class ClaudeCode(Harness):
         result = {"harness": self.name, "key": key, "declared": declared,
                   "ok": all(sorted(declared[n]) == sorted(t) for n, t in sets.items()),
                   "checked": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-        STATE.mkdir(parents=True, exist_ok=True)
+        private_directory(STATE)
         cache.write_text(json.dumps(result, indent=2))
         if not result["ok"]:
             raise Problem(f"Claude Code {key['claude']} declares {declared}, but subcontract expects {sets}")
@@ -262,7 +286,8 @@ class ClaudeCode(Harness):
                            ANTHROPIC_MODEL="capture-model", CLAUDE_CONFIG_DIR=tmp,
                            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", SUBCONTRACT_ACTIVE="1")
                 with open(os.devnull, "w") as null:
-                    p = subprocess.Popen(self.argv(cfg, "capture-model", tools, "x"), env=env, cwd=tmp,
+                    command = self.command(cfg, self.argv(cfg, "capture-model", tools, "x")[1:])
+                    p = subprocess.Popen(command, env=env, cwd=tmp,
                                          stdin=subprocess.DEVNULL, stdout=null, stderr=null, start_new_session=True)
                     end = time.time() + timeout
                     while not seen and p.poll() is None and time.time() < end:
@@ -280,6 +305,7 @@ class ClaudeCode(Harness):
 # ---------------------------------------------------------------- Codex CLI
 
 class Codex(Harness):
+    npm_package = "@openai/codex"
     name, binary, api = "codex", "codex", "responses"
     tools = ["exec_command", "write_stdin", "apply_patch"]
     web_tools = []       # Codex's web search is an OpenAI server tool; local servers can't provide it

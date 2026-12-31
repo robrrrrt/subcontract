@@ -75,7 +75,7 @@ class LimiterLogic(unittest.TestCase):
         self.lim.pinned = 1
         self.lim.acquire("first")
         with self.lim._state() as s:
-            s["waiting"]["older"] = capacity.os.getpid()
+            s["waiting"]["older"] = capacity.process_identity()
         self.lim.release("first")
         with patch.object(capacity.time, "sleep") as poll:
             self.assertFalse(self.lim.acquire("new", cancelled=lambda: poll.called))
@@ -97,7 +97,7 @@ class LimiterLogic(unittest.TestCase):
         self.lim.acquire("a")
         self.lim.acquire("b")
         with self.lim._state() as s:
-            s["waiting"]["c"], s["demand_since"] = capacity.os.getpid(), self.clock.t
+            s["waiting"]["c"], s["demand_since"] = capacity.process_identity(), self.clock.t
         self.clock.t += 601
         self.lim.acquire("c")  # demand above the limit for the probe period: one more is tried
         self.assertEqual(self.lim.snapshot()["request_limit"], 3)

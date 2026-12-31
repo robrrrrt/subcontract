@@ -21,6 +21,9 @@ work off the parent's (cloud) tokens and onto a model you run yourself.
 
 ## Install
 
+See [Windows setup and verification](WINDOWS.md) for native CLI testing
+and the WSL2 workflow.
+
 Requirements: macOS or Linux, Python 3.11+ (uv installs one if needed), git,
 the worker harness CLIs you want to use ([Claude Code](https://docs.anthropic.com/en/docs/claude-code)
 `claude`, [Codex CLI](https://github.com/openai/codex) `codex`), and a model
@@ -582,8 +585,9 @@ shell can use it. The instructions it needs are in one skill,
 - **Platform.** macOS (Seatbelt) and Linux (bubblewrap), both tested end to
   end with Claude Code and Codex workers on oMLX serving a Qwen 4 35B-A3B
   quantization: Linux with Claude Code 2.1.33x and Codex CLI 0.171, macOS 27.2
-  on Apple silicon with Claude Code 2.1.332 and Codex CLI 0.172. Windows is not
-  supported (WSL2 counts as Linux).
+  on Apple silicon with Claude Code 2.1.332 and Codex CLI 0.172. Native
+  Windows worker execution is gated on sandbox validation. See the
+  [Windows support status](WINDOWS.md).
 - **macOS sandbox.** `sandbox-exec` is deprecated by Apple but still the
   mechanism Codex and Claude Code use themselves. A tool that insists on
   writing outside the job folder, `TMPDIR` and `/var/folders` gets

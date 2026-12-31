@@ -1,5 +1,4 @@
 """Harness-neutral core: configuration, endpoints, slots, snapshots, sandbox, gateway, checks and patches."""
-import fcntl
 import http.client
 import http.server
 import json
@@ -10,6 +9,7 @@ import select
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -23,6 +23,7 @@ from pathlib import Path
 from . import host_mcp, server_ollama, server_omlx
 from .capacity import Limiter
 from .network import Proxy
+from .platform_io import lock, private_directory
 
 HOME = Path.home()
 CONFIG_PATH = Path(os.environ.get("SUBCONTRACT_CONFIG", HOME / ".config/subcontract/config.toml"))
@@ -257,11 +258,11 @@ def emit(value):
     print(json.dumps(value, indent=2))
 
 
-def git(*args, cwd, check=True, **kw):
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, **kw)
+def git(*args, cwd, check=True, binary=False, **kw):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, **kw)
     if check and r.returncode:
-        raise Problem(f"git {' '.join(args)} failed: {r.stderr.strip()}")
-    return r.stdout
+        raise Problem(f"git {' '.join(args)} failed: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout if binary else r.stdout.decode("utf-8", errors="surrogateescape")
 
 
 # ---------------------------------------------------------------- readiness and slots
@@ -314,19 +315,18 @@ def busy_slots(cfg):
             continue
         with slot_path(i).open("a") as f:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(f, fcntl.LOCK_UN)
+                lock(f, blocking=False)
             except BlockingIOError:
                 n += 1
     return n
 
 
 def take_slot(cfg):
-    STATE.mkdir(parents=True, exist_ok=True)
+    private_directory(STATE)
     for i in range(cfg["max_concurrent"]):
-        f = slot_path(i).open("w")
+        f = slot_path(i).open("a")
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock(f, blocking=False)
             return f
         except BlockingIOError:
             f.close()
@@ -482,11 +482,61 @@ def parse_status(text):
 
 # ---------------------------------------------------------------- snapshot and sandbox
 
+def check_tree(root, max_mb):
+    """Stop at the configured non-Git size bound and never follow directory links."""
+    size = 0
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for item in entries:
+                info = item.stat(follow_symlinks=False)
+                if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise Problem(f"Windows snapshots cannot include links or junctions: {item.path}")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(item.path)
+                else:
+                    size += info.st_size
+                    if size > max_mb * 1024 * 1024:
+                        raise Problem(f"{root} is over snapshot_max_mb {max_mb}")
+
+
+def windows_snapshot(top, src):
+    """Build a self-contained Git baseline without sharing objects or following reparse points."""
+    files = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=top)
+    src.mkdir()
+    for name in filter(None, files.split("\0")):
+        path = top / name
+        if not path.is_relative_to(top) or ".." in Path(name).parts or Path(name).is_reserved():
+            raise Problem(f"unsupported Windows snapshot path {name!r}")
+        current = top
+        for component in Path(name).parts:
+            current /= component
+            try:
+                info = current.lstat()
+            except FileNotFoundError:  # tracked file deleted in the working tree
+                break
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise Problem(f"Windows snapshots cannot include links or junctions: {name}")
+        else:
+            if not path.is_file():
+                raise Problem(f"unsupported Windows snapshot entry {name!r}")
+            dest = src / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+    git("init", "-q", cwd=src)
+    git("config", "core.autocrlf", "false", cwd=src)
+
+
 def snapshot(job, cwd, links, cfg):
     """Copy the working state (including uncommitted and untracked files) into job/src."""
     src = job / "src"
     top = git("rev-parse", "--show-toplevel", cwd=cwd, check=False).strip()
-    if top:
+    if os.name == "nt" and (links or cwd.drive.startswith("\\\\")):
+        raise Problem("Windows snapshots require a local checkout without --link")
+    if top and os.name == "nt":
+        top = Path(top)
+        windows_snapshot(top, src)
+    elif top:
         top = Path(top)
         base = git("stash", "create", cwd=top).strip() or git("rev-parse", "HEAD", cwd=top).strip()
         git("clone", "-q", "--shared", "--no-checkout", str(top), str(src), cwd=job)
@@ -498,11 +548,10 @@ def snapshot(job, cwd, links, cfg):
             shutil.copy2(top / rel, dest, follow_symlinks=False)
     else:
         top = cwd
-        size = int(subprocess.run(["du", "-sm", str(cwd)], capture_output=True, text=True).stdout.split()[0])
-        if size > cfg["snapshot_max_mb"]:
-            raise Problem(f"{cwd} is {size} MB, over snapshot_max_mb {cfg['snapshot_max_mb']}")
+        check_tree(cwd, cfg["snapshot_max_mb"])
         shutil.copytree(cwd, src, symlinks=True)
         git("init", "-q", cwd=src)
+        git("config", "core.autocrlf", "false", cwd=src)
     exclude = src / ".git/info/exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     for rel in links:
@@ -535,6 +584,8 @@ def sandbox_tool():
         if not shutil.which("bwrap"):
             raise Problem("bubblewrap (bwrap) not installed")
         return "bwrap"
+    if sys.platform == "win32":
+        raise Problem("native Windows sandbox unavailable: use a Linux checkout in WSL2")
     raise Problem(f"unsupported platform {sys.platform}: subcontract needs Linux or macOS")
 
 
@@ -649,6 +700,10 @@ def base_env(job, extra):
 
 def stop_group(p):
     import signal
+    if os.name == "nt":
+        subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        p.wait(timeout=10)
+        return
     os.killpg(p.pid, signal.SIGTERM)
     try:
         p.wait(10)
@@ -1078,7 +1133,8 @@ def run_checks(job, cwd_in_src, checks, cfg, env, root, network=True, gateway=No
     for i, check in enumerate(checks):
         log = job / f"check-{i}.log"
         with log.open("w") as out:
-            argv = sandbox_argv(job, cwd_in_src, cfg, root, network=network, gateway=gateway) + ["bash", "-c", check]
+            shell = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"] if os.name == "nt" else ["bash", "-c"]
+            argv = sandbox_argv(job, cwd_in_src, cfg, root, network=network, gateway=gateway) + shell + [check]
             t0 = time.time()
             code, timed_out, _ = run_limited(argv, env, cwd_in_src, cfg["check_timeout_seconds"], out, subprocess.STDOUT)
         tail = log.read_text(errors="replace")[-1500:]
@@ -1090,10 +1146,11 @@ def run_checks(job, cwd_in_src, checks, cfg, env, root, network=True, gateway=No
 def collect_changes(job, src, writes_abs):
     ident = ["-c", "user.name=subcontract", "-c", "user.email=worker@localhost"]
     git("add", "-A", cwd=src)
-    patch = git("diff", "--cached", "--binary", "HEAD", cwd=src)
-    (job / "changes.patch").write_text(patch)
-    names = [l.split("\t") for l in git("diff", "--cached", "--name-status", "HEAD", cwd=src).splitlines()]
-    changed = [{"status": n[0], "path": n[-1]} for n in names]
+    patch = git("diff", "--cached", "--binary", "HEAD", cwd=src, binary=True)
+    (job / "changes.patch").write_bytes(patch)
+    # Report both sides of a rename for scope checking, even when the patch stores it as one operation.
+    names = git("diff", "--cached", "--no-renames", "--name-status", "-z", "HEAD", cwd=src).split("\0")
+    changed = [{"status": status, "path": path} for status, path in zip(names[::2], names[1::2])]
     git(*ident, "reset", "-q", cwd=src)
     violations = [c["path"] for c in changed
                   if not any((src / c["path"]).resolve() == w or w in (src / c["path"]).resolve().parents
@@ -1117,14 +1174,11 @@ def apply_patch(job, force=False):
     if result["scope_violations"] and not force:
         raise Problem(f"patch touches paths outside --write: {result['scope_violations']}; pass --force to apply anyway")
     patch = job / "changes.patch"
-    if not patch.read_text():
+    if not patch.stat().st_size:
         raise Problem("the job produced no changes")
     root = meta["root"]
-    gitdir = git("rev-parse", "--git-dir", cwd=root, check=False).strip()
-    base = ["git", "apply", "--whitespace=nowarn"]
-    if not gitdir:
-        base.append("--unsafe-paths")
-    r = subprocess.run(base + ["--check", str(patch)], cwd=root, capture_output=True, text=True)
+    base = ["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn"]
+    r = subprocess.run(base + ["--check", str(patch)], cwd=root, capture_output=True, text=True, errors="replace")
     if r.returncode:
         raise Problem("patch no longer applies cleanly:\n" + r.stderr.strip())
     subprocess.run(base + [str(patch)], cwd=root, check=True)

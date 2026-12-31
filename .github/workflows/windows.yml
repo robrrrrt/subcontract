@@ -1,0 +1,36 @@
+name: Windows runtime
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - name: Installed CLI and managed skills
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'user profile ü'
+          New-Item -ItemType Directory -Path $env:USERPROFILE -Force
+          Set-Location $env:RUNNER_TEMP
+          subcontract --help
+          subcontract --version
+          subcontract install
+          subcontract install
+          subcontract uninstall
+      - name: State, snapshots, patches and installation
+        run: python -m unittest discover -s tests -k StateLocks -k SnapshotAndApply -k InstallRoundTrip -k LimiterLogic
