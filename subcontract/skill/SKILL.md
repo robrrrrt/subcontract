@@ -142,7 +142,11 @@ time than running them one after another. Split larger work into independent
 jobs with disjoint `--write` paths, or fan out read-only inspections. Each job
 is a separate snapshot. Don't split tightly coupled changes.
 
-How many: `ready` reports `free_slots`, which already accounts for the
+Use the same model for parallel jobs unless both fit in memory.
+`free_slots` measures capacity for the loaded model only. Check
+`ready --model MODEL` before switching.
+
+`ready` reports `free_slots`, which already accounts for the
 server's learned capacity (`request_limit`) and for jobs other sessions are
 running on the selected endpoint, including those between requests. Start
 that many at most. Available slots do not guarantee enough model memory.

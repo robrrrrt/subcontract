@@ -81,6 +81,9 @@ class ServerInfo(unittest.TestCase):
             self.assertEqual(info["model_sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
             self.assertFalse(info["model_loaded"])
             self.assertEqual(info["memory_free_gb"], 20.0)
+            self.assertTrue(info["fits_beside_loaded"])
+            self.assertEqual(info["memory_available_gb"], 40.0)
+            self.assertEqual(info["model_size_gb"], 20.0)
             self.assertEqual(info["load_estimate_seconds"], 10)
             advice = " ".join(omlx.suggestions(cfg, ep, info))
             for part in ("at most 4 requests", "65536 tokens", "forces the model's own sampling",

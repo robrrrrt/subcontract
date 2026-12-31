@@ -473,7 +473,11 @@ All gateways on one endpoint share a request limit
 ([`capacity.py`](subcontract/capacity.py)), so requests beyond what the server
 can run wait in the gateway rather than in the server's queue, and that
 waiting is added back to the job's time limit. `ready` counts `free_slots`
-against it. `endpoint_jobs` counts jobs on that endpoint even between requests,
+against it. With oMLX admin data, if a requested model cannot fit alongside
+a busy model, `ready` reports `model_fits: false` and exits nonzero.
+Both commands try the next configured endpoint when available. Idle models
+may be evicted, so the check only blocks a switch while work is active.
+`endpoint_jobs` counts jobs on that endpoint even between requests,
 when the server can still hold their contexts in memory. Queued jobs take
 turns, one request at a time. `progress JOB`
 shows `request_wait_seconds` for the oldest request still waiting for a slot,

@@ -69,6 +69,9 @@ def server_info(ep, model, timeout):
         "model_sampling": {k: settings[k] for k in SAMPLING_KEYS if settings.get(k) not in (None, 0)},
         "force_sampling": bool(settings.get("force_sampling")),
         "memory_ceiling_gb": round(ceiling / GB, 1) if ceiling else None,
+        "model_size_gb": round(size / GB, 1) if size else None,
+        "memory_available_gb": round((ceiling - used) / GB, 1) if free is not None else None,
+        "fits_beside_loaded": free >= 0 if free is not None and size and not loaded else None,
         "memory_free_gb": round(free / GB, 1) if free is not None else None,
         "load_estimate_seconds": round(size / GB * per_gb) if per_gb and size and not loaded else 0,
     }
@@ -112,7 +115,7 @@ def suggestions(cfg, ep, info):
         out.append(f"oMLX unloads the model after {ttl} s idle: pin it or raise its TTL to avoid reloads "
                    f"between jobs.")
     free = info.get("memory_free_gb")
-    if free is not None:
+    if free is not None and free >= 0 and info.get("fits_beside_loaded") is not False:
         parallel = min(jobs, server or jobs)
         if free < 2 * parallel:
             out.append(f"Only {free} GB of oMLX's memory ceiling is left beyond the loaded models for "

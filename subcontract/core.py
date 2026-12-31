@@ -243,9 +243,20 @@ def select_endpoint(cfg, name=None, model=None, compatible=None, *, preload=Fals
             requests = cap["requests_in_flight"] + cap["requests_waiting"]
             jobs = busy_slots(cfg, candidate)
             cap["endpoint_jobs"] = jobs
+            server = info.get("server_admin") or {}
+            requested = model or ep["model"]
+            fits = server.get("fits_beside_loaded", (server.get("memory_free_gb") or 0) >= 0)
+            if server.get("model_loaded") is False and fits is False and (
+                    requests or info.get("queue") or (jobs and busy_slots(cfg, candidate, excluding=requested))):
+                loaded = ", ".join(info.get("loaded") or []) or "another model"
+                size, available = server.get("model_size_gb"), server.get("memory_available_gb")
+                detail = f"needs {size} GB with {available} GB free" if size and available is not None else "cannot fit"
+                reason = f"{requested} {detail} while {loaded} is in use"
+                if preload or len(names) > 1:
+                    raise Problem(reason)
+                info.update(model_fits=False, error=reason)
             if len(names) > 1 and max(requests, jobs) >= cap["request_limit"]:
                 raise Problem("no-free-slot")
-            server = info.get("server_admin") or {}
             if preload and server.get("model_loaded") is False:
                 adapter = SERVERS[ep["server"]]
                 timeout = min(900, max(120, 3 * server["load_estimate_seconds"]))
@@ -323,7 +334,7 @@ def slot_path(i):
     return STATE / f"slot-{i}.lock"
 
 
-def busy_slots(cfg, endpoint_name=None):
+def busy_slots(cfg, endpoint_name=None, *, excluding=None):
     n = 0
     for i in range(cfg["max_concurrent"]):
         if not slot_path(i).exists():
@@ -333,7 +344,8 @@ def busy_slots(cfg, endpoint_name=None):
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(f, fcntl.LOCK_UN)
             except BlockingIOError:
-                if endpoint_name is None or f.read() == endpoint_name:
+                owner, _, model = f.read().partition("\n")
+                if (endpoint_name is None or owner == endpoint_name) and model != excluding:
                     n += 1
     return n
 
