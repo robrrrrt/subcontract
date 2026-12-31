@@ -143,6 +143,33 @@ class EndpointFallback(unittest.TestCase):
         self.assertEqual(info["skipped"][0]["reason"], "no-free-slot")
         self.assertEqual([call.args[2] for call in probe.call_args_list], ["override", "override"])
 
+    @mock.patch.object(core, "probe", side_effect=lambda *args: {})
+    def test_ready_counts_jobs_between_requests_on_their_own_endpoint(self, probe):
+        cfg = config(endpoint=["one", "two"], endpoints=self.endpoints, max_requests=1)
+        with core.take_slot(cfg) as slot:
+            slot.write("one")
+            slot.flush()
+            args = cli.parser().parse_args(["ready", "--endpoint", "one"])
+            with mock.patch.object(cli, "emit") as emit, mock.patch.object(H.ClaudeCode, "version", return_value="v"):
+                cli.cmd_ready(cfg, args)
+                self.assertEqual(emit.call_args.args[0]["free_slots"], 0)
+            self.assertEqual(core.select_endpoint(cfg)[0]["name"], "two")
+        self.assertEqual(core.select_endpoint(cfg)[0]["name"], "one")
+
+    @mock.patch.object(core.server_omlx, "preload", side_effect=RuntimeError("HTTP 507: insufficient memory"))
+    @mock.patch.object(core, "probe")
+    def test_run_skips_failed_preload_before_starting_worker(self, probe, preload):
+        self.endpoints["one"].update(server="omlx", server_admin=True)
+        cfg = config(endpoint=["one", "two"], endpoints=self.endpoints)
+        cold = {"server_admin": {"model_loaded": False, "load_estimate_seconds": 30}}
+        probe.side_effect = [cold, {}, cold]
+        ep, info = core.select_endpoint(cfg, preload=True)
+        self.assertEqual(ep["name"], "two")
+        self.assertIn("507", info["skipped"][0]["reason"])
+        with self.assertRaisesRegex(core.Problem, "507"):
+            core.select_endpoint(cfg, "one", preload=True)
+        self.assertEqual(preload.call_count, 2)
+
 
 class Selection(unittest.TestCase):
     def test_auto_matches_parent(self):

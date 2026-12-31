@@ -220,7 +220,8 @@ servers in order. `ready` and `run` each choose the first compatible server
 offering the requested model with a free request slot. Their JSON gives
 `endpoint` and the earlier candidates in `skipped` with reasons. A single
 name or explicit `--endpoint` allows queueing on that server. Each probe has
-its own timeout. Jobs stay on the selected endpoint through retries.
+its own timeout. If a cold model fails to load, `run` tries the next
+endpoint before launch. Jobs stay on the selected endpoint through retries.
 
 Top-level keys set job defaults (harness, timeouts, network, effort), limits
 (`max_concurrent` jobs, `max_requests`, `context_tokens`) and sandbox paths
@@ -469,7 +470,9 @@ All gateways on one endpoint share a request limit
 ([`capacity.py`](subcontract/capacity.py)), so requests beyond what the server
 can run wait in the gateway rather than in the server's queue, and that
 waiting is added back to the job's time limit. `ready` counts `free_slots`
-against it. Queued jobs take turns, one request at a time. `progress JOB`
+against it. `endpoint_jobs` counts jobs on that endpoint even between requests,
+when the server can still hold their contexts in memory. Queued jobs take
+turns, one request at a time. `progress JOB`
 shows `request_wait_seconds` for the oldest request still waiting for a slot,
 even before the worker records its first step. The field is null otherwise.
 

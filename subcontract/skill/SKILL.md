@@ -137,10 +137,11 @@ is a separate snapshot. Don't split tightly coupled changes.
 
 How many: `ready` reports `free_slots`, which already accounts for the
 server's learned capacity (`request_limit`) and for jobs other sessions are
-running. Start that many at most. A job keeps one request in flight at a time.
+running on the selected endpoint, including those between requests. Start
+that many at most. Available slots do not guarantee enough model memory.
 subcontract learns the limit from the server's queueing, and requests above it
-wait in the gateway without using up the job's time limit, so a few too many
-does no harm. A `run` with no free job slot (`max_concurrent`) fails at once.
+wait in the gateway with bounded time compensation. A `run` with no free
+job slot (`max_concurrent`) fails at once.
 
 For a review whose findings you can't check with tests, run the same brief 3
 times in parallel (`--kind review`, different `--id`s) and treat findings only

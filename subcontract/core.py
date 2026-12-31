@@ -229,7 +229,7 @@ def endpoint(cfg, name=None):
     return cfg["endpoints"][name]
 
 
-def select_endpoint(cfg, name=None, model=None, compatible=None):
+def select_endpoint(cfg, name=None, model=None, compatible=None, *, preload=False):
     """Probe once per candidate. A single or forced endpoint can still queue at the gateway."""
     names = [name] if name else cfg["endpoint_order"]
     skipped = []
@@ -240,8 +240,23 @@ def select_endpoint(cfg, name=None, model=None, compatible=None):
                 compatible(ep)
             info = probe(cfg, ep, model or ep["model"])
             cap = limiter(cfg, ep, server_max(info)).snapshot()
-            if len(names) > 1 and cap["requests_in_flight"] + cap["requests_waiting"] >= cap["request_limit"]:
+            requests = cap["requests_in_flight"] + cap["requests_waiting"]
+            jobs = busy_slots(cfg, candidate)
+            cap["endpoint_jobs"] = jobs
+            if len(names) > 1 and max(requests, jobs) >= cap["request_limit"]:
                 raise Problem("no-free-slot")
+            server = info.get("server_admin") or {}
+            if preload and server.get("model_loaded") is False:
+                adapter = SERVERS[ep["server"]]
+                timeout = min(900, max(120, 3 * server["load_estimate_seconds"]))
+                try:
+                    info["model_load_seconds"] = adapter.preload(ep, model or ep["model"], timeout)
+                except RuntimeError as exc:
+                    raise Problem(str(exc)) from exc
+                # A loaded model can have a smaller context than the advertised maximum.
+                loaded = adapter.server_info(ep, model or ep["model"], cfg["ready_timeout_seconds"])
+                if loaded.get("model_loaded"):
+                    info["server_admin"] = loaded
         except Problem as exc:
             if len(names) == 1:
                 raise
@@ -290,7 +305,8 @@ def probe(cfg, ep, model):
         s = http_json(ep, "/api/status", t)
         out.update(loaded=s.get("loaded_models"), queue=s.get("active_requests", 0) + s.get("waiting_requests", 0))
         out["own_jobs"] = busy_slots(cfg)
-        foreign = out["queue"] - out["own_jobs"]
+        # Jobs holding a worker slot can be using another endpoint or still starting up.
+        foreign = out["queue"] - limiter(cfg, ep).snapshot()["requests_in_flight"]
         if foreign > cfg["max_queue"]:
             raise Problem(f"server busy: {foreign} other requests active or waiting (max_queue {cfg['max_queue']})")
     except (OSError, ValueError, http.client.HTTPException, TypeError, AttributeError):
@@ -307,26 +323,29 @@ def slot_path(i):
     return STATE / f"slot-{i}.lock"
 
 
-def busy_slots(cfg):
+def busy_slots(cfg, endpoint_name=None):
     n = 0
     for i in range(cfg["max_concurrent"]):
         if not slot_path(i).exists():
             continue
-        with slot_path(i).open("a") as f:
+        with slot_path(i).open("r") as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(f, fcntl.LOCK_UN)
             except BlockingIOError:
-                n += 1
+                if endpoint_name is None or f.read() == endpoint_name:
+                    n += 1
     return n
 
 
 def take_slot(cfg):
     STATE.mkdir(parents=True, exist_ok=True)
     for i in range(cfg["max_concurrent"]):
-        f = slot_path(i).open("w")
+        f = slot_path(i).open("a")
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Clear the previous owner only after the claim succeeds.
+            f.truncate(0)
             return f
         except BlockingIOError:
             f.close()
