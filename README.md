@@ -417,6 +417,27 @@ and retries within `server_retries` if it has yet to forward response headers.
 Once forwarding has begun, it cuts the stalled stream and lets the worker
 resume. Busy servers and endpoints without activity data keep the full timeout.
 
+### Host MCP tools
+
+Register a trusted stdio server in the user config. Its command runs on the
+host with your account permissions, from your home directory. It inherits
+PATH, HOME, LANG, SYSTEMROOT when available and the listed environment variables.
+
+```toml
+[mcp.docs]
+command = "docs-server"
+args = ["--stdio"]
+env_vars = ["DOCS_TOKEN"]
+tools = ["lookup", "search"]
+```
+
+Pass `--mcp docs:lookup` to grant just that tool to a job. Repeat the flag
+for additional tools. Only selected servers start. The gateway checks each
+call against the job's grants and forwards tool results through the sandbox
+bridge. Credentials stay with the server. Tools can return data to the
+worker and perform actions on the host, so choose grants accordingly.
+`mcp_calls` records server, tool and outcome. Calls time out after 120 seconds.
+
 ### Web MCP bridge
 
 [`web_mcp_bridge.py`](subcontract/web_mcp_bridge.py) is a small MCP server

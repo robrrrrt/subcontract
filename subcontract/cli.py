@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, core, harness as H
+from . import __version__, core, harness as H, host_mcp
 from .core import Problem, emit
 
 
@@ -55,6 +55,10 @@ def cmd_run(cfg, args):
     task = args.task or sys.stdin.read()
     if not task.strip():
         raise Problem("empty task: pass it on stdin or with --task")
+    try:
+        allowed = host_mcp.select(cfg.get("mcp", {}), args.mcp)
+    except ValueError as e:
+        raise Problem(str(e)) from e
     if args.dry_run:
         ep = core.endpoint(cfg, args.endpoint)
     else:
@@ -82,6 +86,8 @@ def cmd_run(cfg, args):
     if kind not in core.WRITING_KINDS and args.write:
         raise Problem(f"--kind {kind} is read-only; drop --write or use change/tests")
     system = core.compose_system(h, kind, cwd, cfg, web_names, network)
+    if allowed:
+        system += "\nHost MCP tools available for this task: " + ", ".join(args.mcp) + ".\n"
     if args.dry_run:
         user = core.build_prompt(task, args.write, args.check, Path("."))
         print(f"[harness {h.name} ({why}), endpoint {ep['name']}, model {model}]")
@@ -114,7 +120,7 @@ def cmd_run(cfg, args):
     meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
             "model": model, "skipped": info["skipped"], "config_sources": cfg.get("sources", {}),
             "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
-            "web": web_names, "network": network, "effort": cfg["effort"], "timeout": timeout,
+            "web": web_names, "mcp": args.mcp, "network": network, "effort": cfg["effort"], "timeout": timeout,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
     (job / "task.txt").write_text(task)
     try:
@@ -137,11 +143,19 @@ def cmd_run(cfg, args):
         system_file.write_text(system)
         if hasattr(h, "prepare"):
             h.prepare(job, cfg, model, context, gateway, cwd_in_src, system)
-        if bridge:
-            h.add_mcp(job, {"web": {"command": sys.executable,
-                                    "args": ["-I", str(core.PKG / "web_mcp_bridge.py"), "--base-url", gateway.url,
-                                             "--token-env", "SUBCONTRACT_WEB_TOKEN"],
-                                    "env": {"SUBCONTRACT_WEB_TOKEN": gateway.token}}})
+        bridges = {}
+        for name in (["web"] if bridge else []) + list(allowed):
+            options = ["-I", str(core.PKG / "web_mcp_bridge.py"), "--base-url", gateway.url,
+                       "--token-env", "SUBCONTRACT_WEB_TOKEN", "--timeout", "130"]
+            if name in allowed:
+                try:
+                    gateway.mcp[name] = host_mcp.Session(cfg["mcp"][name], allowed[name])
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    raise Problem(f"cannot start MCP server {name}: {e}") from e
+                options += ["--host-mcp", name]
+            bridges[name] = {"command": sys.executable, "args": options, "env": {"SUBCONTRACT_WEB_TOKEN": gateway.token}}
+        if bridges:
+            h.add_mcp(job, bridges)
         sandbox = core.sandbox_argv(job, cwd_in_src, cfg, top, h.binary, network, gateway)
         exe = core.harness_command(cfg, h.binary)
         boxed = lambda cmd: sandbox + ([exe] + cmd[1:] if cmd[0] == h.binary else cmd)  # noqa: E731
@@ -228,6 +242,7 @@ def cmd_run(cfg, args):
                   "capacity_wait_seconds": round(gateway.limiter.waited, 1), "turns": wr["turns"], "stop_cause": stop_cause,
                   "followups": followups, "report_requested": "report" in followups,
                   "server_failures": gateway.failures,
+                  "mcp_calls": gateway.mcp_calls,
                   "exit_code": results[-1]["exit_code"], "harness_exits": exits,
                   "stopped": stopped, "tool_stats": stats, "tokens": {"input": wr["input"], "output": wr["output"]},
                   "network": network, "web": (gateway.web + h.web_requests(job)) if args.web else None,
@@ -332,6 +347,8 @@ def parser():
                    help="let the worker and checks use the network (e.g. LAN services); default from config "
                         "network, normally off: only the model server (and --web tools) are reachable")
     p.add_argument("--id", help="short label for the job id")
+    p.add_argument("--mcp", action="append", default=[], metavar="SERVER:TOOL",
+                   help="grant one configured host MCP tool to this job; repeat for more")
     p.add_argument("--task", help="task text instead of stdin")
     p.add_argument("--kind", choices=core.KINDS, help="worker prompt module; default: change with --write, else inspect")
     p.add_argument("--dry-run", action="store_true", help="print the composed prompts and their size; run nothing")

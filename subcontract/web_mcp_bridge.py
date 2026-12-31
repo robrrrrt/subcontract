@@ -36,8 +36,9 @@ TOOLS = [
 
 
 class Bridge:
-    def __init__(self, base_url, token, timeout=120):
+    def __init__(self, base_url, token, timeout=120, host_mcp=None):
         self.base, self.token, self.timeout = base_url.rstrip("/").removesuffix("/v1"), token, timeout
+        self.host_mcp = host_mcp
 
     def post(self, path, body):
         headers = {"Content-Type": "application/json"}
@@ -100,6 +101,12 @@ def handle(bridge, msg):
                   "serverInfo": {"name": NAME, "version": VERSION}}
     elif method == "ping":
         result = {}
+    elif bridge.host_mcp and method in ("tools/list", "tools/call"):
+        params = msg.get("params") or {}
+        result = bridge.post("/mcp/" + bridge.host_mcp, {"method": method, "name": params.get("name"),
+                                                        "arguments": params.get("arguments", {})})
+        if result.get("ok") is False:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": error_text(result)}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
@@ -130,9 +137,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", required=True, help="model server root, e.g. http://127.0.0.1:8000")
     ap.add_argument("--token-env", default="WEB_MCP_TOKEN", help="environment variable holding the API key")
+    ap.add_argument("--host-mcp", help="name of a host MCP session exposed by the job gateway")
     ap.add_argument("--timeout", type=int, default=120, help="seconds per search or fetch")
     args = ap.parse_args(argv)
-    serve(Bridge(args.base_url, os.environ.get(args.token_env, ""), args.timeout))
+    serve(Bridge(args.base_url, os.environ.get(args.token_env, ""), args.timeout, args.host_mcp))
 
 
 if __name__ == "__main__":

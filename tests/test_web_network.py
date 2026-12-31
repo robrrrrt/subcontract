@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from subcontract import core, web_mcp_bridge as bridge  # noqa: E402
+from subcontract import core, host_mcp, web_mcp_bridge as bridge  # noqa: E402
 
 _STATE = tempfile.TemporaryDirectory()
 core.STATE = Path(_STATE.name)
@@ -111,6 +111,40 @@ class GatewayAndNetwork(unittest.TestCase):
         self.assertFalse(err)
         self.assertEqual(self.gw.web, ["search: tomllib"])
         self.assertEqual(self.server.seen[0][1], "Bearer real-key")
+
+    def test_host_mcp_grants_only_selected_tools(self):
+        program = """
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg:
+        continue
+    if msg['method'] == 'initialize':
+        result = {}
+    elif msg['method'] == 'tools/list':
+        result = {'tools': [{'name': 'lookup'}, {'name': 'write'}]}
+    else:
+        text = 'found' if os.environ['TEST_HOST_VALUE'] == 'fixture' else 'missing'
+        result = {'content': [{'type': 'text', 'text': text}]}
+    print(json.dumps({'id': msg['id'], 'result': result}), flush=True)
+"""
+        spec = {"command": sys.executable, "args": ["-I", "-c", program],
+                "env_vars": ["TEST_HOST_VALUE"], "tools": ["lookup", "write"]}
+        with self.assertRaises(ValueError):
+            host_mcp.select({"docs": spec}, ["docs:delete"])
+        allowed = host_mcp.select({"docs": spec}, ["docs:lookup"])
+        with mock.patch.dict("os.environ", TEST_HOST_VALUE="fixture"):
+            session = host_mcp.Session(spec, allowed["docs"])
+        self.gw.mcp["docs"] = session
+        b = bridge.Bridge(self.gw.url, self.gw.token, host_mcp="docs")
+        listed, found, denied = rpc(b, {"id": 1, "method": "tools/list"},
+                                    {"id": 2, "method": "tools/call", "params": {"name": "lookup"}},
+                                    {"id": 3, "method": "tools/call", "params": {"name": "write"}})
+        self.assertEqual(listed["result"]["tools"], [{"name": "lookup"}])
+        self.assertEqual(found["result"]["content"][0]["text"], "found")
+        self.assertIn("error", denied)
+        self.assertEqual(self.gw.mcp_calls, [{"server": "docs", "tool": "lookup", "ok": True}])
+        self.assertEqual(self.server.seen, [])
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bwrap"), "needs bubblewrap")
     def test_linux_network_off_reaches_only_the_gateway(self):
