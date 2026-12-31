@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import host_mcp, server_ollama, server_omlx
+from . import host_mcp, server_ollama, server_omlx, wsl
 from .capacity import Limiter
 from .network import Proxy
 from .platform_io import lock, private_directory
@@ -574,6 +574,25 @@ def snapshot(job, cwd, links, cfg):
     return top, src
 
 
+def wsl_boundary(cfg, cwd):
+    """Reject Windows-backed paths and verify the namespace before contacting a model server."""
+    if wsl.version() is None:
+        return
+    if wsl.version() == 1:
+        raise Problem("WSL1 cannot run workers; use WSL2 with a Linux checkout")
+    try:
+        mounts = wsl.hidden()
+        for path in [repo_root(Path(cwd).resolve()), STATE, *cfg["writable_paths"]]:
+            if wsl.exposed(path, mounts) or any(m.is_relative_to(Path(path).resolve()) for m in mounts):
+                raise Problem("WSL2 requires Linux paths for checkout, state and writable_paths; use your Linux home")
+        check = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-net", "--unshare-pid",
+                                "--", "/bin/true"], capture_output=True, timeout=10)
+        if check.returncode:
+            raise Problem("WSL2 bubblewrap probe failed; enable unprivileged user namespaces in the distribution")
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as exc:
+        raise Problem(f"cannot verify WSL2 isolation: {exc}") from exc
+
+
 def sandbox_tool():
     """The sandbox this platform uses, or a Problem saying what is missing."""
     if sys.platform == "darwin":
@@ -622,12 +641,15 @@ def sandbox_argv(job, cwd_in_src, cfg, root=None, binary=None, network=True, gat
         port = gateway.port if gateway and gateway.proxy else None
         return seatbelt_argv(job, cfg, expose, network, port)
     argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for p in cfg["hide_paths"]:
+    mounts = wsl.hidden()
+    for p in [*cfg["hide_paths"], *map(str, mounts)]:
         if Path(p).is_dir():
             argv += ["--tmpfs", p]
         elif Path(p).exists():
             argv += ["--ro-bind", "/dev/null", p]
     for d in expose:
+        if wsl.exposed(d, mounts):
+            raise Problem("install a Linux harness inside WSL2")
         argv += ["--ro-bind", d, d]
     if root and Path(root).resolve().is_relative_to("/tmp"):  # the snapshot borrows its git objects
         argv += ["--ro-bind", str(root), str(root)]
@@ -691,6 +713,9 @@ def seatbelt_argv(job, cfg, expose=(), network=True, port=None):
 def base_env(job, extra):
     """A small allowlisted environment: nothing from the parent's credentials or agent variables."""
     env = {k: os.environ[k] for k in ("PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL") if k in os.environ}
+    if wsl.version() == 2:
+        env["PATH"] = wsl.linux_path(env.get("PATH", ""), wsl.hidden())
+        env["SHELL"] = "/bin/bash"
     tmp = job / "home/tmp"
     tmp.mkdir(parents=True, exist_ok=True)
     env.update(HOME=str(HOME), TMPDIR=str(tmp), PYTHONDONTWRITEBYTECODE="1", **{ACTIVE_ENV: "1"})

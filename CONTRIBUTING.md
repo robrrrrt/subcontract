@@ -53,6 +53,15 @@ virtual environment is needed.
 python3 -m unittest discover -s tests
 ```
 
+For Windows testing, follow [WINDOWS.md](WINDOWS.md). Record OS build,
+architecture, Python, Git, harness and model versions and the test transcript
+with secrets removed. On WSL2 also record the distribution, kernel, WSL and
+bubblewrap versions. Run the boundary test from a Linux-home checkout.
+For each target repeat the smoke test with a failing check, an out-of-scope
+edit, a missing key, a disconnected endpoint and a timeout. Confirm a new
+job can acquire the slot after interruption and that missing isolation stops
+the launch. Keep platform support claims limited to verified combinations.
+
 For real jobs, `subcontract-dev` uses the same config and job folder as your
 installed copy. To keep test jobs, and the request limit they teach, apart
 from your real ones, point it at a scratch config (a copy of yours, mode

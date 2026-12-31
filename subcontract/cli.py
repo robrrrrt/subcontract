@@ -33,6 +33,7 @@ def job_config(args):
 
 def cmd_ready(cfg, args):
     sandbox = core.sandbox_tool()
+    core.wsl_boundary(cfg, args.cwd)
     ep, out = core.select_endpoint(cfg, args.endpoint, args.model, lambda ep: H.select(cfg, ep, args.harness))
     h, why = H.select(cfg, ep, args.harness)
     out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox,
@@ -52,6 +53,7 @@ def cmd_check(cfg, args):
 def cmd_run(cfg, args):
     if not args.dry_run:
         core.sandbox_tool()
+        core.wsl_boundary(cfg, args.cwd)
     if os.environ.get(core.ACTIVE_ENV) == "1":
         raise Problem("refusing to start a worker from inside a worker")
     task = args.task or sys.stdin.read()

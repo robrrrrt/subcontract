@@ -157,6 +157,8 @@ only if it runs unusually long). Never start a worker
 from inside a worker.
 
 ## Limits
+- Native Windows jobs require a verified sandbox. For WSL2 testing, run
+  the Linux CLI and Linux harness from a Linux-home checkout. See WINDOWS.md.
 - With the network off, `--check` commands can't download dependencies
   either; pass `--network` when they must.
 - The request limit only sees subcontract's own requests. Other clients on the
