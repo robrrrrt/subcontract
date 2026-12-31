@@ -24,6 +24,7 @@ context_tokens = 131072       # per-worker context cap, 16384..1048576 (also cap
 ready_timeout_seconds = 3     # readiness probe budget per request, 1..30
 max_queue = 2                 # not ready if OTHER clients have more active+waiting requests than this (oMLX /api/status)
 snapshot_max_mb = 500         # largest non-git folder copied
+brief_warn_words = 300        # warn above this many words in the task, 0..100000 (0 disables)
 summary_max_chars = 6000      # cap on the worker report in the result's summary, 500..100000; a longer one is
                               # cut with a note, and the full report is always in the job's report.md
 instructions_max_chars = 8000 # cap on project instruction text the helper inlines; 0 lists paths only

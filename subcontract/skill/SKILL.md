@@ -40,18 +40,25 @@ coding, review and honesty tasks well from a bare issue description.
   you report it.
 
 ## Writing the brief
-Write it like an issue, not a plan: the model explores and plans well on its
-own. Your tokens go into the brief and the
-review, so keep both small.
-- Say what's wrong or wanted, what must keep working, and the check command.
-  Don't list files to read or steps to take unless you already know them for
-  certain from your own work; let it find the code.
-- Never ask for a quota ("up to 5 defects", "find 3 issues"): models fill it.
-  Ask for the defect classes that matter and accept "none found".
-- Name the area (directory or component) only when the repo is large and the
-  task could plausibly sprawl. subcontract adds its rules and the project's
-  instruction files. Its report is a claim; the patch and your checks are the
-  evidence.
+Aim for fewer than 250 words. The worker designs the solution. Leave out
+mechanisms, names to add, settings and step lists. Attribute any fixed
+constraints to the project owner. Decide whether to share a diagnosis.
+Sharing it makes this an implementation task. State the choice explicitly.
+
+Use this template and omit empty lines.
+
+```
+Task type — independent diagnosis or implementation
+Problem — what the user sees and what they need, in a few sentences
+Starting points — 3–6 relevant files and symbols, design note or commit, evidence path
+Constraints — what must keep working and decisions already made by the owner
+Verification — check command, unavailable fixtures and what the parent must verify
+```
+
+Pointers give the worker a place to start and leave it free to explore.
+Avoid quotas for findings. Name the defect classes and accept “none found”.
+The job keeps the brief in `task.txt`. Check `brief_words` and `warnings` in
+the result or dry run. The default warning threshold is 300 words.
 
 ## Workflow
 1. `subcontract ready --cwd /abs/project` (loads nothing; outside your own sandbox if
