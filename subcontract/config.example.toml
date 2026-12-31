@@ -63,7 +63,7 @@ model = "your-model-id"                 # any id from GET /v1/models; --model ov
 # co_author = "Model Name <you@example.com>"  # the worker in the result's Co-Authored-By trailer;
 #                                       # default: the model id with co_author_email. The parent decides
 #                                       # whether to use it; subcontract never commits
-# server = "omlx"                      # which server this is, for server_admin (only "omlx" so far)
+# server = "omlx"                      # optional adapter: "omlx" or "ollama"
 # server_admin = false                  # true: read the server's own settings through its admin API (oMLX: needs
 #                                       # the main API key) to cap and seed the request limit, fill unset sampling
 #                                       # from the model's settings, preload the model before a job, and list
