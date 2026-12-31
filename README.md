@@ -86,7 +86,9 @@ subcontract apply JOB                               # apply it to your checkout
 subcontract clean JOB
 ```
 
-`run` prints the result as JSON: `status`, `summary` (the worker's report),
+`run` prints the result as JSON: `status`, `summary` (the worker's report,
+cut at `summary_max_chars` with a note; the full text is in `report`, the
+job's `report.md`),
 `stop_cause`, `changed` files, `scope_violations`, `checks`, `warnings`, the
 `patch` path and `co_author`. `subcontract --help` lists every command and
 option.
@@ -126,12 +128,20 @@ exact model. [Config file](#config-file) says how to change it.
    - the server failed mid-reply (an error, a stream cut off, e.g. out of
      memory, or no data for too long): wait 15 s and continue
      (`server_retries`, default 2);
+   - the harness exited mid-turn without its result and the session can be
+     recovered: retry once by default (`harness_retries`), even for exit
+     code zero. If the server also failed, only `server_retries` applies.
+     `harness_exits` lists each exit with its `exit_code` (a negative value
+     identifies the signal that ended it);
    - the turn ended early with time left: continue once (`continue_nudges`);
    - after the time limit, or when continuing didn't finish it: ask once for
      the report only (`report_requested: true`).
 
    `stop_cause` says how it ended: `reported`, `report_requested`,
-   `end_turn_without_report`, `timeout`, `server_error` or `interface_loop`.
+   `end_turn_without_report`, `timeout`, `server_error`, `harness_exit` or
+   `interface_loop`. If Claude Code's result is missing or incomplete,
+   subcontract counts turns and tokens in the session transcript from the
+   start of that attempt.
 6. **Result.** The snapshot is diffed against the baseline, changes outside
    `--write` are flagged, and each `--check` runs in the same sandbox. A
    change job with no changes gets a `no_changes` warning and a non-zero exit,

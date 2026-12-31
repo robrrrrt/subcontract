@@ -124,20 +124,26 @@ def cmd_run(cfg, args):
         exe = core.harness_command(cfg, h.binary)
         boxed = lambda cmd: sandbox + ([exe] + cmd[1:] if cmd[0] == h.binary else cmd)  # noqa: E731
         t0 = time.time()
+        results, followups = [], []
 
         def attempt(n, cmd, limit):
             with h.output_path(job, n).open("w") as out, (job / "worker.err").open("a" if n else "w") as err:
-                return core.run_limited(boxed(cmd), env, cwd_in_src, limit, out, err,
-                                        watch=lambda: h.stats(job, cfg)["stop"],
-                                        extra=lambda: gateway.limiter.waited)
+                started_at = time.time()
+                code, timed_out, stopped = core.run_limited(
+                    boxed(cmd), env, cwd_in_src, limit, out, err,
+                    watch=lambda: h.stats(job, cfg)["stop"], extra=lambda: gateway.limiter.waited)
+            result = h.result(job, n, timed_out, started_at=started_at)
+            result["exit_code"] = code
+            results.append(result)
+            return code, timed_out, stopped
 
         code, timed_out, stopped = attempt(0, h.launch(job, cfg, model, native, system_file,
                                                        core.build_prompt(task, args.write, args.check, rel)), timeout)
-        results, followups, ever_timed_out = [h.result(job, 0, timed_out)], [], timed_out
+        ever_timed_out = timed_out
         while not stopped and results[-1]["session"]:
             left = timeout + min(timeout, gateway.limiter.waited) - (time.time() - t0)
             nxt = core.next_followup(results[-1]["text"], bool(gateway.last_failure), followups, timed_out, code,
-                                     left, cfg)
+                                     left, cfg, results[-1]["exited"])
             if not nxt:
                 break
             cause, text, limit = nxt
@@ -148,7 +154,10 @@ def cmd_run(cfg, args):
             code, timed_out, stopped = attempt(n, h.resume(job, cfg, model, native, system_file,
                                                            results[-1]["session"], text, n), limit)
             ever_timed_out = ever_timed_out or timed_out
-            results.append(h.result(job, n, timed_out))
+        # attempts whose harness exited mid-turn without its result (a stopped attempt was killed by us)
+        exits = [{"attempt": i, "exit_code": r["exit_code"]} for i, r in enumerate(results)
+                 if r["exited"] and not (stopped and i == len(results) - 1)]
+        harness_exited = bool(exits) and exits[-1]["attempt"] == len(results) - 1
         wr = dict(results[-1])
         wr["text"] = next((r["text"] for r in reversed(results) if r["text"]), "")
         for k in ("input", "output", "turns"):
@@ -164,6 +173,8 @@ def cmd_run(cfg, args):
             status = "interface_loop"
         elif server_failed:
             status = "server_error"
+        elif harness_exited and reported == "unreported":
+            status = "harness_exit"
         elif timed_out:
             status = "timed_out" if reported == "unreported" else "timed_out+" + reported
         else:
@@ -172,6 +183,8 @@ def cmd_run(cfg, args):
             stop_cause = "interface_loop"
         elif server_failed:
             stop_cause = "server_error"
+        elif harness_exited and reported == "unreported":
+            stop_cause = "harness_exit"
         elif ever_timed_out:
             stop_cause = "timeout"
         elif reported == "unreported":
@@ -187,6 +200,7 @@ def cmd_run(cfg, args):
                   "capacity_wait_seconds": round(gateway.limiter.waited, 1), "turns": wr["turns"], "stop_cause": stop_cause,
                   "followups": followups, "report_requested": "report" in followups,
                   "server_failures": gateway.failures,
+                  "exit_code": results[-1]["exit_code"], "harness_exits": exits,
                   "stopped": stopped, "tool_stats": stats, "tokens": {"input": wr["input"], "output": wr["output"]},
                   "network": network, "web": (gateway.web + h.web_requests(job)) if args.web else None,
                   "sampling": ep["sampling"] or None, "model_load_seconds": load_seconds,
@@ -194,7 +208,8 @@ def cmd_run(cfg, args):
                   "changed": changed, "scope_violations": violations,
                   "checks": checks, "checks_passed": all(c["exit"] == 0 for c in checks) if checks else None,
                   "patch": str(job / "changes.patch"), "patch_bytes": patch_bytes,
-                  "warnings": warnings, "summary": text[:cfg["summary_max_chars"]]}
+                  "warnings": warnings, "report": str(job / "report.md"),
+                  "summary": core.summarize(text, cfg["summary_max_chars"], job / "report.md")}
         if not text and code:
             result["error_tail"] = (job / "worker.err").read_text(errors="replace")[-1500:]
         (job / "result.json").write_text(json.dumps(result, indent=2))
