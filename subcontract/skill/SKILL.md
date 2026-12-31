@@ -92,6 +92,9 @@ review, so keep both small.
    - `--dry-run` prints the composed prompts and their size without running.
    - `--mcp SERVER:TOOL` grants one configured host-side tool. Only grant
      tools the task requires and the user has authorized. Review `mcp_calls`.
+   - `--allow-host HOST:PORT` gives the worker and checks HTTP(S) proxy
+     access to one destination. Repeat for more hosts. Clients must use
+     the proxy environment variables.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
    unreported/timed_out/server_error/memory_guard/harness_exit/interface_loop/error),
    `stop_cause`,

@@ -201,6 +201,18 @@ the endpoint:
 Each search query and fetched URL that goes through the bridge is listed in
 the result's `web` field, and the result says whether the network was on.
 
+Use `--allow-host mirror.example.org:443` for restricted access. Repeat it
+for other destinations. Each grant accepts an exact DNS name, literal IP or
+CIDR, optionally followed by a port (bracket IPv6 addresses with a port).
+IP ranges match literal addresses. An omitted port allows every port.
+
+The worker and checks receive the same job-scoped HTTP and HTTPS proxy.
+Clients must honor the proxy variables or use HTTP CONNECT. Direct outbound
+networking stays disabled. Keep the gateway's loopback address in
+`no_proxy`. Use `localhost` for an explicitly granted host loopback service.
+The flag overrides a configured full network grant and is mutually exclusive
+with `--network`. The job lists the requested grants under `allow_hosts`.
+
 ### Config file
 
 Set `endpoint = ["local", "backup"]` above the endpoint tables to try those
