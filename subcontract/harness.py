@@ -119,18 +119,19 @@ class ClaudeCode(Harness):
     def output_path(self, job, attempt):
         return job / ("worker.json" if attempt == 0 else f"attempt-{attempt}.json")
 
-    def result(self, job, attempt, timed_out):
+    def result(self, job, attempt, timed_out, started_at=None):
         out = self.output_path(job, attempt)
         try:
             wr = json.loads(out.read_text() or "{}")
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             wr = {}
         if not wr.get("session_id"):
             # Killed at the time limit, or exited without writing its result: the session transcript survives,
             # and gives the session to resume and this attempt's turns and usage (entries since it started).
             log = self.transcript(job)
-            since = out.stat().st_mtime if out.exists() else 0  # an empty output file keeps its start time
-            turns, usage = self.transcript_usage(log, since)
+            if started_at is None:
+                started_at = out.stat().st_mtime if out.exists() else 0
+            turns, usage = self.transcript_usage(log, started_at)
             return {"text": "", "session": log.stem if log else None, "is_error": False, "turns": turns,
                     **usage, "exited": not timed_out}
         usage = wr.get("usage") or {}
@@ -344,7 +345,7 @@ class Codex(Harness):
     def output_path(self, job, attempt):
         return job / ("worker.jsonl" if attempt == 0 else f"attempt-{attempt}.jsonl")
 
-    def result(self, job, attempt, timed_out):
+    def result(self, job, attempt, timed_out, started_at=None):
         """This attempt's text, usage and turns; the session id comes from the first attempt."""
         session, usage_in, usage_out, turns, error, ended = None, 0, 0, 0, None, False
         for n in range(attempt + 1):

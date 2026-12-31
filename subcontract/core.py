@@ -344,7 +344,11 @@ def next_followup(text, server_failed, followups, timed_out, code, left, cfg, ex
     continuing is used up, is the report requested, and only once."""
     if server_failed and followups.count("server_retry") < cfg["server_retries"] and not timed_out and left > 60:
         return "server_retry", SERVER_RETRY, left
-    if exited and followups.count("harness_retry") < cfg["harness_retries"] and not timed_out and left > 60:
+    if exited and not timed_out:
+        # A failed server request owns its retry budget. An exit is never a normal end of turn,
+        # even when the harness returned zero.
+        if server_failed or followups.count("harness_retry") >= cfg["harness_retries"] or left <= 60:
+            return None
         return "harness_retry", HARNESS_RETRY, left
     if parse_status(text) != "unreported" or "report" in followups:
         return None

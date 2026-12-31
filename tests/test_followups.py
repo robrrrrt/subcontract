@@ -162,6 +162,18 @@ class Followups(unittest.TestCase):
         self.assertIsNone(r(["harness_retry"]))  # a second exit, with its non-zero code, ends the job
         self.assertEqual(core.next_followup("", False, [], True, None, 3000, self.cfg, exited=True)[0], "report")
 
+    def test_zero_exit_cannot_bypass_harness_retry_limit(self):
+        for retries in (0, 1):
+            cfg = dict(self.cfg, harness_retries=retries)
+            done = ["harness_retry"] * retries
+            self.assertIsNone(core.next_followup("", False, done, False, 0, 3000, cfg, exited=True))
+
+    def test_server_failure_takes_precedence_over_harness_exit(self):
+        retry = core.next_followup("", True, [], False, 1, 3000, self.cfg, exited=True)
+        self.assertEqual(retry[0], "server_retry")
+        done = ["server_retry"] * self.cfg["server_retries"]
+        self.assertIsNone(core.next_followup("", True, done, False, 1, 3000, self.cfg, exited=True))
+
     def test_messages_say_who_sends_them(self):
         for text in (core.FINISH, core.CONTINUE, core.SERVER_RETRY, core.HARNESS_RETRY):
             self.assertIn("not from the user", text)
@@ -211,6 +223,10 @@ class HarnessExitWithoutResult(unittest.TestCase):
             self.assertEqual((r["session"], r["turns"], r["input"], r["output"], r["exited"]),
                              ("3ef05e2d", 2, 210, 16, True))
             self.assertFalse(cc.result(job, 0, True)["exited"])  # killed at the time limit: not an exit
+            for partial in (b'{"session_id":', b'{"result":"\xe2\x80'):
+                out.write_bytes(partial)
+                os.utime(out, (start + 600, start + 600))  # partial output written after both turns
+                self.assertEqual(cc.result(job, 0, False, started_at=start), r)
             out.write_text(json.dumps({"session_id": "s", "result": "STATUS: completed", "num_turns": 3}))
             self.assertFalse(cc.result(job, 0, False)["exited"])
 
