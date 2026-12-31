@@ -18,11 +18,25 @@ from . import __version__, core, harness as H
 from .core import Problem, emit
 
 
+def job_config(args):
+    cfg = core.load_config(cwd=args.cwd)
+    for key, flag in (("endpoint", "endpoint"), ("model", "model"), ("timeout_seconds", "timeout"),
+                      ("link", "link"), ("check", "check"), ("kind", "kind")):
+        if not hasattr(args, flag):
+            continue
+        if getattr(args, flag) is not None:
+            cfg["sources"][key] = "--" + flag
+        elif key != "endpoint":
+            setattr(args, flag, cfg.get(key, [] if key in ("link", "check") else None))
+    return cfg
+
+
 def cmd_ready(cfg, args):
     sandbox = core.sandbox_tool()
     ep, out = core.select_endpoint(cfg, args.endpoint, args.model, lambda ep: H.select(cfg, ep, args.harness))
     h, why = H.select(cfg, ep, args.harness)
-    out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox)
+    out.update(harness=h.name, harness_reason=why, harness_version=h.version(), sandbox=sandbox,
+               config_sources=cfg.get("sources", {}))
     core.take_slot(cfg).close()
     available = out["request_limit"] - out["requests_in_flight"] - out["requests_waiting"]
     out["free_slots"] = max(0, min(cfg["max_concurrent"] - core.busy_slots(cfg), available))
@@ -93,7 +107,8 @@ def cmd_run(cfg, args):
     job.mkdir(parents=True)
     gateway.state = job / "gateway.json"
     meta = {"id": jid, "cwd": str(cwd), "harness": h.name, "harness_reason": why, "endpoint": ep["name"],
-            "model": model, "skipped": info["skipped"], "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
+            "model": model, "skipped": info["skipped"], "config_sources": cfg.get("sources", {}),
+            "kind": kind, "write": args.write, "checks": args.check, "links": args.link,
             "web": web_names, "network": network, "effort": cfg["effort"], "timeout": timeout,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "server": ep["base_url"]}
     (job / "task.txt").write_text(task)
@@ -202,6 +217,7 @@ def cmd_run(cfg, args):
         stats = {k: v for k, v in h.stats(job).items() if k != "stop"}
         result = {"job": jid, "harness": h.name, "endpoint": ep["name"], "kind": kind, "status": status,
                   "model": model, "skipped": info["skipped"], "seconds": seconds,
+                  "config_sources": meta["config_sources"],
                   "capacity_wait_seconds": round(gateway.limiter.waited, 1), "turns": wr["turns"], "stop_cause": stop_cause,
                   "followups": followups, "report_requested": "report" in followups,
                   "server_failures": gateway.failures,
@@ -286,6 +302,7 @@ def parser():
     sub = ap.add_subparsers(dest="cmd", required=True)
     harness_help = "worker harness: auto (match the parent agent), claude-code or codex"
     p = sub.add_parser("ready", help="check endpoint, model, harness and a free slot; loads nothing")
+    p.add_argument("--cwd", default=".", help="directory for project settings")
     p.add_argument("--model")
     p.add_argument("--endpoint")
     p.add_argument("--harness", choices=core.HARNESS_CHOICES, help=harness_help)
@@ -293,9 +310,9 @@ def parser():
     p.add_argument("--cwd", default=".", help="working directory for the task (default: current)")
     p.add_argument("--write", action="append", default=[], metavar="PATH",
                    help="path (relative to --cwd) the worker may change; repeat; none = read-only")
-    p.add_argument("--check", action="append", default=[], metavar="CMD",
+    p.add_argument("--check", action="append", metavar="CMD",
                    help="shell command run in the sandbox after the worker; repeat")
-    p.add_argument("--link", action="append", default=[], metavar="PATH",
+    p.add_argument("--link", action="append", metavar="PATH",
                    help="ignored repo path (relative to repo root) to expose read-only, e.g. .cache")
     p.add_argument("--timeout", type=int, help="seconds for the worker (default from config)")
     p.add_argument("--model")
@@ -340,7 +357,7 @@ def main(argv=None):
         from . import install
         return getattr(install, args.cmd)(args.dry_run)
     try:
-        cfg = core.load_config()
+        cfg = job_config(args) if args.cmd in ("run", "ready") else core.load_config()
         return {"ready": cmd_ready, "run": cmd_run, "show": cmd_show, "progress": cmd_progress, "apply": cmd_apply,
                 "list": cmd_list, "clean": cmd_clean, "check-harness": cmd_check}[args.cmd](cfg, args) or 0
     except Problem as e:

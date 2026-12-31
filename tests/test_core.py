@@ -65,6 +65,45 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["endpoints"]["e"]["apis"], ["anthropic"])
 
 
+class ProjectDefaults(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo"
+        self.cwd = self.root / "sub"
+        self.cwd.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.user = Path(tmp.name) / "user.toml"
+        self.user.write_text('max_concurrent=4\n[endpoints.local]\nbase_url="http://localhost"\n'
+                             'api_key="k"\nmodel="m"\n')
+        self.shared = self.root / ".subcontract/config.toml"
+        self.shared.parent.mkdir()
+
+    def test_precedence_and_sources(self):
+        self.assertEqual(core.load_config(self.user, self.cwd), core.load_config(self.user))
+        self.shared.write_text('effort="low"\nmax_concurrent=2\nlink=[".cache"]\ncheck=["make test"]\n')
+        local = self.shared.with_name("config.local.toml")
+        local.write_text('effort="medium"\nmodel="other"\n')
+        args = cli.parser().parse_args(["run", "--cwd", str(self.cwd), "--check", "make fast", "--model", "chosen"])
+        with mock.patch.object(core, "CONFIG_PATH", self.user):
+            cfg = cli.job_config(args)
+        self.assertEqual((cfg["effort"], cfg["max_concurrent"]), ("medium", 2))
+        self.assertEqual((args.model, args.check, args.link), ("chosen", ["make fast"], [".cache"]))
+        self.assertEqual(cfg["sources"]["effort"], str(local))
+        self.assertEqual(cfg["sources"]["link"], str(self.shared))
+        self.assertEqual(cfg["sources"]["model"], "--model")
+
+    def test_refuses_wider_trust_and_invalid_defaults(self):
+        (self.root / "outside").symlink_to(self.root.parent, target_is_directory=True)
+        for data in ('endpoints={}', 'base_url="x"', 'api_key="x"', 'api_key_env="x"', 'writable_paths=[]',
+                     'hide_paths=[]', 'network=true', 'harness="codex"', 'other=1', 'endpoint="unknown"',
+                     'max_concurrent=5', 'timeout_seconds=0', 'kind="oops"', 'link=["../file"]',
+                     'link=["outside/file"]', 'check=["cd ../.."]', 'check=["cat /etc/hosts"]'):
+            self.shared.write_text(data)
+            with self.subTest(data=data), self.assertRaises(core.Problem):
+                core.load_config(self.user, self.cwd)
+
+
 class EndpointFallback(unittest.TestCase):
     def setUp(self):
         self.endpoints = {name: {"base_url": "http://localhost", "api_key": "k", "model": name}

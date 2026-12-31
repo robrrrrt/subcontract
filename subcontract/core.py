@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import select
+import shlex
 import shutil
 import socket
 import subprocess
@@ -149,13 +150,71 @@ def set_endpoint_order(cfg, value):
     cfg["endpoint"] = names[0]
 
 
-def load_config(path=None):
+PROJECT_KEYS = {"endpoint", "model", "timeout_seconds", "check_timeout_seconds", "max_concurrent",
+                "effort", "link", "check", "kind"}
+
+
+def project_defaults(path, root, cwd):
+    """Read only job defaults. Repository files cannot supply credentials or sandbox permissions."""
+    if not path.resolve().is_relative_to(root) or not path.is_file():
+        raise Problem(f"{path} must be a regular file inside the project")
+    values = tomllib.loads(path.read_text())
+    refused = values.keys() - PROJECT_KEYS
+    if refused:
+        raise Problem(f"{path}: forbidden project settings: {', '.join(sorted(refused))}")
+    if "kind" in values and values["kind"] not in KINDS:
+        raise Problem(f"{path}: unknown kind")
+    if "model" in values and (not isinstance(values["model"], str) or not values["model"].strip()):
+        raise Problem(f"{path}: model must be a nonempty id")
+    for key in ("link", "check"):
+        items = values.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
+            raise Problem(f"{path}: {key} must be a list of nonempty strings")
+        for item in items:
+            if key == "check" and re.search(r"[;&|<>`$\n]", item):
+                raise Problem(f"{path}: use a simple check command or a project script")
+            words = shlex.split(item) if key == "check" else [item]
+            base = cwd if key == "check" else root
+            for word in words:
+                value = word.partition("=")[2] if "=" in word and key == "check" else word
+                p = Path(value)
+                if (p.is_absolute() or ".." in p.parts or value.startswith("~") or "\n" in value
+                        or not (base / p).resolve().is_relative_to(root)):
+                    raise Problem(f"{path}: {key} paths must stay inside the project")
+    return values
+
+
+def load_config(path=None, cwd=None):
     path = Path(path or CONFIG_PATH)
     try:
         data = tomllib.loads(path.read_text())
     except FileNotFoundError:
         raise Problem(f"missing config {path}; run `subcontract install` to create it")
-    return validate(data)
+    cfg = validate(data)
+    sources = {key: str(path) for key in data.keys() & PROJECT_KEYS}
+    cfg["sources"] = sources
+    if cwd is None:
+        return cfg
+    cwd = Path(cwd).resolve()
+    if not cwd.is_dir():
+        raise Problem(f"cwd {cwd} is not a directory")
+    root = repo_root(cwd).resolve()
+    for name in ("config.toml", "config.local.toml"):
+        project = root / ".subcontract" / name
+        if not project.exists():
+            continue
+        try:
+            values = project_defaults(project, root, cwd)
+        except (ValueError, OSError, RuntimeError) as e:
+            raise Problem(f"{project}: {e}") from e
+        merged = validate({**data, **values})
+        if merged["max_concurrent"] > cfg["max_concurrent"]:
+            raise Problem(f"{project}: max_concurrent may only be lowered")
+        sources.update(dict.fromkeys(values, str(project)))
+        data.update(values)
+        cfg = merged
+    cfg["sources"] = sources
+    return cfg
 
 
 def endpoint(cfg, name=None):
@@ -443,9 +502,12 @@ def snapshot(job, cwd, links, cfg):
     exclude.parent.mkdir(parents=True, exist_ok=True)
     for rel in links:
         target = (top / rel).resolve()
+        dest = src / rel
+        if (Path(rel).is_absolute() or ".." in Path(rel).parts or not target.is_relative_to(top.resolve())
+                or not dest.parent.resolve().is_relative_to(src.resolve())):
+            raise Problem(f"--link {rel}: path must stay inside the repository")
         if not target.exists():
             raise Problem(f"--link {rel}: {target} does not exist")
-        dest = src / rel
         if dest.exists() or dest.is_symlink():
             raise Problem(f"--link {rel}: already present in the snapshot")
         dest.parent.mkdir(parents=True, exist_ok=True)
