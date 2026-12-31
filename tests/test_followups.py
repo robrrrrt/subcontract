@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from subcontract import core, harness as H  # noqa: E402
@@ -38,6 +39,17 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers["content-length"]))
         case = json.loads(self.headers["x-case"])
+        if case in ("bad_request", "memory_guard", "recover"):
+            self.server.requests.append(case)
+            if case == "recover" and self.server.requests.count(case) == 2:
+                case = "complete"
+            else:
+                self.send_response(400)
+                self.end_headers()
+                message = ("oMLX prefill memory guard rejected this prompt: Prefill would require ~31.75 GB "
+                           "peak (current 23.10 GB + KV+SDPA 8.65 GB) but the prefill limit is 31.55 GB")
+                self.wfile.write(json.dumps({"detail": "bad model" if case == "bad_request" else message}).encode())
+                return
         if case == "silent_before_first_token":
             time.sleep(3)
         self.send_response(200)
@@ -61,6 +73,40 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
 
 class GatewayNoticesFailedReplies(unittest.TestCase):
+    @patch.object(core, "SERVER_RETRY_WAIT", 0)
+    def test_memory_guard_retries_only_the_rejected_request(self):
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        up.requests = []
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
+        self.addCleanup(up.shutdown)
+        cfg = core.validate({"server_retries": 1, "endpoints": {"guard": {
+            "base_url": f"http://127.0.0.1:{up.server_port}", "api_key": "k", "model": "m"}}})
+        gw = core.Gateway(cfg, core.endpoint(cfg))
+        self.addCleanup(gw.close)
+
+        def send(case):
+            req = urllib.request.Request(gw.url + "/v1/messages", data=b'{"model":"m","stream":true}',
+                                         headers={"x-api-key": gw.token, "x-case": json.dumps(case)})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.read()
+
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            send("bad_request")
+        self.assertIn(b"bad model", error.exception.read())
+        self.assertEqual(gw.failures, [])
+        self.assertIn(b"message_stop", send("recover"))
+        self.assertIsNone(gw.last_failure)
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            send("memory_guard")
+        self.assertEqual(error.exception.code, 400)
+        self.assertIn(b"memory guard", error.exception.read())
+        self.assertEqual(up.requests, ["bad_request", "recover", "recover", "memory_guard", "memory_guard"])
+        self.assertEqual(gw.last_failure["kind"], "memory_guard")
+        self.assertIn("31.75 GB", gw.last_failure["error"])
+        self.assertIn("31.55 GB", gw.last_failure["error"])
+        self.assertEqual(gw.limiter.snapshot()["requests_in_flight"], 0)
+
     def test_cases(self):
         up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         threading.Thread(target=up.serve_forever, daemon=True).start()

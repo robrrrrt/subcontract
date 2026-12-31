@@ -138,8 +138,8 @@ exact model. [Config file](#config-file) says how to change it.
      the report only (`report_requested: true`).
 
    `stop_cause` says how it ended: `reported`, `report_requested`,
-   `end_turn_without_report`, `timeout`, `server_error`, `harness_exit` or
-   `interface_loop`. If Claude Code's result is missing or incomplete,
+   `end_turn_without_report`, `timeout`, `server_error`, `harness_exit`,
+   `memory_guard` or `interface_loop`. If Claude Code's result is missing or incomplete,
    subcontract counts turns and tokens in the session transcript from the
    start of that attempt.
 6. **Result.** The snapshot is diffed against the baseline, changes outside
@@ -344,6 +344,13 @@ token for the real API key, which never enters the sandbox; sets the
 endpoint's sampling on Anthropic Messages and OpenAI Responses requests; holds
 requests beyond the [request limit](#adaptive-request-limit); watches replies
 for server failures; and records each web search and fetch for the result.
+
+When the oMLX prefill memory guard rejects a prompt with HTTP 400, the
+gateway releases the request slot, waits 15 seconds and retries that same
+prompt up to `server_retries` times. The worker keeps its session. If the
+prompt still cannot fit, `status` and `stop_cause` are `memory_guard`.
+`warnings` includes the reported peak and limit when available. Run the job
+alone or reduce `context_tokens`.
 
 A server that goes silent counts as a failure too: no first token within
 `first_token_timeout_seconds` (default 1200, which covers a model load and a

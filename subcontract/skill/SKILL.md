@@ -88,14 +88,16 @@ review, so keep both small.
    - `--endpoint`, `--model`, `--harness` override the config.
    - `--dry-run` prints the composed prompts and their size without running.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
-   unreported/timed_out/server_error/harness_exit/interface_loop/error),
+   unreported/timed_out/server_error/memory_guard/harness_exit/interface_loop/error),
    `stop_cause`,
    `warnings`, `harness`, `summary` (a long report is cut with a note: read
    the full one at `report`), `changed`, `scope_violations`, `checks`,
    `patch`. Review the diff: `subcontract show JOB --diff`. A `no_changes`
    warning means a change job wrote nothing: its passing checks prove
    nothing. `server_error` means the model server kept failing (often out of
-   memory with parallel jobs): rerun with fewer jobs at once. `harness_exit`
+   memory with parallel jobs): rerun with fewer jobs at once. For `memory_guard`,
+   check the peak and limit in `warnings` and rerun alone or with a smaller
+   `context_tokens` setting. `harness_exit`
    means the worker program kept quitting mid-turn (`harness_exits` has the
    exit codes): keep the job and report it; any changes so far are in the
    patch.
