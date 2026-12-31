@@ -1121,13 +1121,16 @@ def collect_changes(job, src, writes_abs):
 
 
 def job_dir(jid):
-    job = STATE / "jobs" / jid
-    if not job.is_dir():
-        matches = sorted((STATE / "jobs").glob(f"*{jid}*"))
-        if len(matches) != 1:
-            raise Problem(f"job '{jid}' not found" if not matches else f"job '{jid}' is ambiguous")
-        job = matches[0]
-    return job
+    matches = sorted(j for j in (STATE / "jobs").glob("*")
+                     if jid and jid in j.name and not j.is_symlink() and j.is_dir())
+    if not matches:
+        raise Problem(f"job '{jid}' not found")
+    exact = [j for j in matches if j.name == jid]
+    labels = [j for j in matches if re.sub(r"^\d{8}-\d{6}-", "", j.name) == jid]
+    candidates = exact or labels or matches
+    if len(candidates) > 1:
+        raise Problem(f"job '{jid}' is ambiguous: " + ", ".join(j.name for j in candidates))
+    return candidates[0]
 
 
 def apply_patch(job, force=False):

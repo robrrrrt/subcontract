@@ -352,5 +352,23 @@ class Sandbox(unittest.TestCase):
             self.assertIn(["/dev/null", str(secret_file)], [argv[i:i + 2] for i in range(len(argv))])
 
 
+class JobLookup(unittest.TestCase):
+    def test_exact_label_before_substrings(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(core, "STATE", Path(td)):
+            jobs = Path(td) / "jobs"
+            first = jobs / "20260101-123456-task-fix"
+            first.mkdir(parents=True)
+            (jobs / (first.name + "2")).mkdir()
+            self.assertEqual(core.job_dir("task-fix"), first)
+            self.assertEqual(core.job_dir("fix2").name, first.name + "2")
+            (jobs / "20260102-123456-task-fix").mkdir()
+            with self.assertRaisesRegex(core.Problem, "ambiguous.*20260101.*20260102"):
+                core.job_dir("task-fix")
+            self.assertEqual(core.job_dir(first.name), first)
+            for invalid in ("..", "*", ""):
+                with self.assertRaisesRegex(core.Problem, "not found"):
+                    core.job_dir(invalid)
+
+
 if __name__ == "__main__":
     unittest.main()
