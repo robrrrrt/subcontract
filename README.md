@@ -364,6 +364,13 @@ The harnesses' own stream timers are set a minute longer: their idle timers
 outlast the longer of the two timeouts, since they may already run before the
 first token. The gateway thus acts first and records why.
 
+For `server = "omlx"`, the gateway checks `/api/status` every 30 seconds
+until the first token. Two consecutive idle readings with no active or queued
+requests and no model loading indicate a lost request. The gateway reconnects
+and retries within `server_retries` if it has yet to forward response headers.
+Once forwarding has begun, it cuts the stalled stream and lets the worker
+resume. Busy servers and endpoints without activity data keep the full timeout.
+
 ### Web MCP bridge
 
 [`web_mcp_bridge.py`](subcontract/web_mcp_bridge.py) is a small MCP server

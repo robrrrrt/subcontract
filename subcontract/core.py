@@ -579,6 +579,37 @@ def run_limited(argv, env, cwd, timeout, stdout, stderr, watch=None, extra=None)
 
 # ---------------------------------------------------------------- gateway
 
+ACTIVITY_INTERVAL = 30  # seconds between independent checks before the first token
+
+
+class FirstTokenWatch:
+    """Interrupt a blocked HTTP read only when oMLX repeatedly reports an idle server."""
+    def __init__(self, ep, timeout, sock):
+        self.done = threading.Event()
+        self.lost = False
+        threading.Thread(target=self.watch, args=(ep, timeout, sock), daemon=True).start()
+
+    def watch(self, ep, timeout, sock):
+        was_idle = False
+        while not self.done.wait(ACTIVITY_INTERVAL):
+            try:
+                status = http_json(ep, "/api/status", timeout)
+            except (OSError, ValueError, http.client.HTTPException):
+                return  # preserve the normal timeout if activity cannot be verified
+            if not isinstance(status, dict) or self.done.is_set():
+                return
+            idle = (status.get("active_requests") == 0 and status.get("waiting_requests") == 0
+                    and not status.get("models_loading"))
+            if idle and was_idle:
+                self.lost = True
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            was_idle = idle
+
+
 class Gateway:
     """Local relay between the sandboxed harness and the model server. It applies the configured sampling
     on Anthropic Messages and OpenAI Responses requests, and
@@ -636,7 +667,7 @@ class Gateway:
                 # the request at once rather than holding it for the first-token timeout; the job's server
                 # retries then resume the worker once it is back.
                 if model_call and gw.last_failure and not gw.reachable():
-                    gw.record(f"model server unreachable (checked after: {gw.last_failure['error']})"[:300])
+                    gw.record("model server unreachable")
                     try:
                         self.send_error(503, "model server unreachable")
                     except OSError:
@@ -663,14 +694,21 @@ class Gateway:
                 conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
                 # Until the reply's first token the server may be loading the model or reading a long prompt;
                 # after it, a silent connection means the server stalled or died without closing it.
-                conn = conn_cls(up.netloc, timeout=cfg["first_token_timeout_seconds"])
+                conn = conn_cls(up.netloc, timeout=min(30, cfg["first_token_timeout_seconds"]))
                 sock, started, generating = None, False, False
+                watch = None
                 try:
                     conn.connect()
                     sock = conn.sock  # kept: http.client drops conn.sock once a reply that closes is underway
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    sock.settimeout(cfg["first_token_timeout_seconds"])
                     with gw.lock:
+                        if gw.closing.is_set():
+                            return
                         gw.upstream.add(sock)
                     conn.request(method, up.path.rstrip("/") + self.path, body=body, headers=headers)
+                    if model_call and ep.get("server") == "omlx":
+                        watch = FirstTokenWatch(ep, cfg["ready_timeout_seconds"], sock)
                     resp = conn.getresponse()
                     status = resp.status
                     prefix = b""
@@ -697,12 +735,14 @@ class Gateway:
                     tail, ended, error, client_gone = b"", False, None, False
                     while chunk := prefix or resp.read1(65536):
                         prefix = b""
-                        if not generating and b"delta" in chunk:  # first generated content, in either API
+                        if not generating and b"delta" in tail + chunk:  # first generated content, in either API
                             generating = True
                             sock.settimeout(cfg["idle_timeout_seconds"])
                             if watching:
                                 gw.limiter.first_token(rid)
                                 watching = False
+                        if watch and (generating or not streaming):
+                            watch.done.set()
                         if model_call and streaming:
                             scan = tail + chunk
                             ended = ended or bool(Gateway.STREAM_END.search(scan))
@@ -717,6 +757,8 @@ class Gateway:
                         except OSError:  # the harness hung up (cancelled or killed): not the server's fault
                             client_gone = True
                             break
+                    if watch and watch.lost:
+                        raise ConnectionError("server idle before the first token")
                     if model_call and not guard:
                         if status == 429 or status >= 500:
                             error = error or f"HTTP {status}"
@@ -726,18 +768,24 @@ class Gateway:
                         if error:
                             status = 503  # the server ran out of something (memory, slots): lower the limit
                 except (OSError, http.client.HTTPException) as e:
+                    if watch and watch.lost:
+                        e = "server idle before the first token"
                     if isinstance(e, TimeoutError):
                         wait = cfg["idle_timeout_seconds" if generating else "first_token_timeout_seconds"]
                         e = f"no data for {wait} s " + ("mid-reply" if generating else "before the first token")
                     if model_call:
                         gw.record(f"model server: {e}")
                         status = 503
+                        if watch and watch.lost and not started and can_retry:
+                            return True
                     try:  # once the reply has begun, closing the connection cuts the stream; the harness sees that
                         if not started:
                             self.send_error(502, f"model server: {e}")
                     except OSError:
                         pass
                 finally:
+                    if watch:
+                        watch.done.set()
                     with gw.lock:
                         gw.upstream.discard(sock)
                     conn.close()

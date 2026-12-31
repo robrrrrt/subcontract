@@ -136,6 +136,43 @@ class GatewayNoticesSilentServer(unittest.TestCase):
     """A server that stops sending without closing the connection fails the reply after the idle or
     first-token timeout instead of holding it for the job's whole time limit."""
 
+    def test_idle_server_reconnects_but_slow_active_request_is_not_replayed(self):
+        class Delayed(Upstream):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(self.server.activity).encode())
+
+            def do_POST(self):
+                self.server.calls += 1
+                if self.server.calls == 1:
+                    time.sleep(0.45)
+                    if self.server.activity == idle:
+                        return
+                super().do_POST()
+
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Delayed)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
+        self.addCleanup(up.shutdown)
+        cfg = core.validate({"endpoints": {"slow": {"base_url": f"http://127.0.0.1:{up.server_port}",
+                                                     "api_key": "k", "model": "m", "server": "omlx"}}})
+        gw = core.Gateway(cfg, core.endpoint(cfg))
+        self.addCleanup(gw.close)
+        req = urllib.request.Request(gw.url + "/v1/messages", data=b'{"stream":true}',
+                                     headers={"x-api-key": gw.token, "x-case": '"complete"'})
+        idle = {"active_requests": 0, "waiting_requests": 0, "models_loading": 0}
+        with patch.object(core, "ACTIVITY_INTERVAL", 0.05), patch.object(core, "SERVER_RETRY_WAIT", 0):
+            for activity in (dict(idle, active_requests=1), dict(idle, waiting_requests=1),
+                             dict(idle, models_loading=1), {}, idle):
+                up.activity, up.calls = activity, 0
+                with urllib.request.urlopen(req, timeout=3) as reply:
+                    self.assertIn(b"message_stop", reply.read())
+                self.assertEqual(up.calls, 2 if activity == idle else 1)
+        self.assertEqual(len(gw.failures), 1)
+        self.assertIn("idle", gw.failures[0]["error"])
+        self.assertIsNone(gw.last_failure)
+
     def test_silence_then_unreachable(self):
         up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         threading.Thread(target=up.serve_forever, daemon=True).start()
