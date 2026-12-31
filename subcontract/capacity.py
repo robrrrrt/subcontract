@@ -98,7 +98,7 @@ class Limiter:
                     "requests_waiting": len(s["waiting"]), "adaptive": not self.pinned}
 
     # ------------------------------------------------------------ request lifecycle
-    def acquire(self, rid, cancelled=None):
+    def acquire(self, rid, cancelled=None, on_wait=None):
         """Wait for a free place; False if `cancelled()` turns true first (the client went away)."""
         start = self.clock()
         while True:
@@ -109,13 +109,27 @@ class Limiter:
                         s["demand_since"] = None
                 return False
             with self._state() as s:
+                # Each job has its own gateway process. Preserve arrival order within a job
+                # and move its remaining requests behind the other jobs after each grant.
+                waiting = s["waiting"]
+                pid = os.getpid()
+                waiting[rid] = pid
                 if len(s["inflight"]) < s["limit"]:
-                    s["waiting"].pop(rid, None)
-                    s["inflight"][rid] = {"pid": os.getpid(), "start": self.clock(), "served_at": None}
+                    for key in list(waiting):
+                        if waiting[key] == s.get("last_pid"):
+                            waiting[key] = waiting.pop(key)
+                if len(s["inflight"]) < s["limit"] and next(iter(waiting)) == rid:
+                    del waiting[rid]
+                    s["last_pid"] = pid
+                    if not waiting:
+                        s["demand_since"] = None
+                    s["inflight"][rid] = {"pid": pid, "start": self.clock(), "served_at": None}
                     break
-                s["waiting"][rid] = os.getpid()
                 s["demand_since"] = s["demand_since"] or self.clock()
                 self._maybe_raise(s)
+            if on_wait:
+                on_wait(start)
+                on_wait = None
             time.sleep(POLL)
         self.waited += self.clock() - start
         return True

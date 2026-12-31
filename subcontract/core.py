@@ -604,6 +604,7 @@ class Gateway:
         self.lock = threading.Lock()
         self.failures = []  # model replies the server failed or cut off: {"at", "error"}
         self.last_failure = None  # the most recent model call's failure, None once a call succeeds
+        self.waiting = {}  # request id to time it joined the slot queue
         self.upstream = set()  # open connections to the model server, cut by close()
         self.state = None   # job folder file that mirrors the failures, for `progress` while the job runs
         self.closed = False
@@ -644,7 +645,7 @@ class Gateway:
                 rid, status = secrets.token_hex(8), 0
                 # A request whose harness hung up (killed at a timeout) while it waited for capacity is dropped
                 # rather than sent: the server would generate a reply nobody reads.
-                if model_call and not gw.limiter.acquire(rid, lambda: gw.closed or peer_closed(self.connection)):
+                if model_call and not gw.acquire(rid, self.connection):
                     return
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in Gateway.HOP}
                 headers.update({"x-api-key": ep["api_key"], "Authorization": "Bearer " + ep["api_key"]})
@@ -734,6 +735,30 @@ class Gateway:
         self.url = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def acquire(self, rid, client):
+        def queued(start):
+            with self.lock:
+                self.waiting[rid] = start
+                self.save_state()
+
+        try:
+            return self.limiter.acquire(rid, lambda: self.closed or peer_closed(client), queued)
+        finally:
+            with self.lock:
+                if self.waiting.pop(rid, None) is not None:
+                    self.save_state()
+
+    def save_state(self):
+        """Publish a consistent progress snapshot while holding the gateway lock."""
+        if self.state:
+            try:
+                tmp = self.state.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"last_failure": self.last_failure, "failures": self.failures,
+                                           "waiting_since": min(self.waiting.values(), default=None)}))
+                tmp.replace(self.state)
+            except OSError:
+                pass
+
     def record(self, error):
         with self.lock:
             if not error and not self.last_failure:
@@ -741,11 +766,7 @@ class Gateway:
             self.last_failure = {"at": time.strftime("%H:%M:%S"), "error": error} if error else None
             if error:
                 self.failures = (self.failures + [self.last_failure])[-20:]
-            if self.state:
-                try:
-                    self.state.write_text(json.dumps({"last_failure": self.last_failure, "failures": self.failures}))
-                except OSError:
-                    pass
+            self.save_state()
 
     def reachable(self):
         """Whether the server answers its model list within the readiness timeout."""

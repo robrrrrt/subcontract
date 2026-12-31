@@ -239,14 +239,15 @@ def cmd_progress(cfg, args):
     job = core.job_dir(args.job)
     h = job_harness(job)
     log = h.transcript(job)
-    if not log:
-        raise Problem("no transcript yet")
-    steps = h.steps(job)
+    steps = h.steps(job) if log else []
     out = {"job": job.name, "harness": h.name, "finished": (job / "result.json").exists(), "steps": len(steps),
-           "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime), "recent": steps[-args.last:]}
+           "last_activity_seconds_ago": round(time.time() - log.stat().st_mtime) if log else None,
+           "recent": steps[-args.last:], "request_wait_seconds": None}
     try:  # written by the job's gateway when a model reply fails; last_failure is None once one succeeds
         gw = json.loads((job / "gateway.json").read_text())
         out.update(server_failures=gw["failures"][-5:], server_failing=gw["last_failure"])
+        if not out["finished"] and gw.get("waiting_since") is not None:
+            out["request_wait_seconds"] = round(max(0, time.time() - gw["waiting_since"]), 1)
     except (OSError, ValueError, KeyError):
         pass
     emit(out)
