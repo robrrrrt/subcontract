@@ -68,3 +68,10 @@ model = "your-model-id"                 # any id from GET /v1/models; --model ov
 #                                       # the main API key) to cap and seed the request limit, fill unset sampling
 #                                       # from the model's settings, preload the model before a job, and list
 #                                       # setting suggestions in `ready`. subcontract never changes server settings
+
+# Optional host stdio MCP servers. No servers or tool grants by default.
+# [mcp.docs]                            # name: letters, digits, dash or underscore, 1..64, except "web"
+# command = "docs-server"               # required executable, launched on the host from your home directory
+# args = ["--stdio"]                    # string arguments, default []
+# env_vars = ["DOCS_TOKEN"]             # extra host environment variable names, default []
+# tools = ["lookup"]                    # required nonempty list of allowed names, grant with --mcp docs:lookup

@@ -90,6 +90,8 @@ review, so keep both small.
    - `ready` and `run` select the first usable endpoint in the configured
      list. Use `--endpoint` to force one. `--model` and `--harness` override defaults.
    - `--dry-run` prints the composed prompts and their size without running.
+   - `--mcp SERVER:TOOL` grants one configured host-side tool. Only grant
+     tools the task requires and the user has authorized. Review `mcp_calls`.
 3. Read the printed JSON: `status` (completed/partial/blocked/failed/
    unreported/timed_out/server_error/memory_guard/harness_exit/interface_loop/error),
    `stop_cause`,

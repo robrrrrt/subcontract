@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import server_ollama, server_omlx
+from . import host_mcp, server_ollama, server_omlx
 from .capacity import Limiter
 
 HOME = Path.home()
@@ -76,6 +76,10 @@ class Problem(Exception):
 
 def validate(data):
     cfg = {**DEFAULTS, **{k: v for k, v in data.items() if k != "endpoints"}}
+    try:
+        host_mcp.validate(cfg.get("mcp", {}))
+    except ValueError as e:
+        raise Problem(str(e)) from e
     for key, (lo, hi) in RANGES.items():
         if not isinstance(cfg[key], int) or isinstance(cfg[key], bool) or not lo <= cfg[key] <= hi:
             raise Problem(f"config {key} must be an integer in {lo}..{hi}")
@@ -728,6 +732,8 @@ class Gateway:
         self.cfg, self.ep = cfg, ep
         self.limiter = limiter(cfg, ep, known)
         self.web = []       # web searches and fetches relayed for the worker (the web MCP bridge)
+        self.mcp = {}
+        self.mcp_calls = []
         self.unix = None
         self.lock = threading.Lock()
         self.failures = []  # model replies the server failed or cut off: {"at", "error"}
@@ -749,6 +755,9 @@ class Gateway:
                     return
                 body = self.rfile.read(int(self.headers.get("content-length") or 0)) if method == "POST" else None
                 path = urllib.parse.urlsplit(self.path).path
+                if path.startswith("/mcp/"):
+                    self.host_tool(path[5:], body)
+                    return
                 model_call = method == "POST" and path in Gateway.SAMPLED
                 if method == "POST" and path in ("/v1/web/search", "/v1/web/fetch"):
                     try:
@@ -889,6 +898,35 @@ class Gateway:
                     if model_call:
                         gw.limiter.release(rid, status)
 
+            def host_tool(self, name, body):
+                session = gw.mcp.get(name)
+                if not session or not body:
+                    self.send_error(403)
+                    return
+                try:
+                    msg = json.loads(body)
+                    tool = msg.get("name")
+                    if msg.get("method") == "tools/list":
+                        result = {"tools": list(session.tools.values())}
+                    elif msg.get("method") == "tools/call" and tool in session.tools:
+                        args = msg.get("arguments", {})
+                        if not isinstance(args, dict):
+                            raise ValueError("invalid arguments")
+                        call = {"server": name, "tool": tool, "ok": False}
+                        gw.mcp_calls.append(call)
+                        result = session.request("tools/call", {"name": tool, "arguments": args})
+                        call["ok"] = not result.get("isError")
+                    else:
+                        self.send_error(403)
+                        return
+                except (OSError, ValueError, TypeError, AttributeError):
+                    self.send_error(502, "MCP request failed")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode())
+
             def do_POST(self):
                 self.relay("POST")
 
@@ -967,6 +1005,8 @@ class Gateway:
         """Stop serving and cut any request still open to the model server: the job is over, so its reply has
         no reader, and servers that stop generating when the client disconnects (oMLX does) free the slot."""
         self.closing.set()
+        for session in self.mcp.values():
+            session.close()
         with self.lock:
             open_now = list(self.upstream)
         for sock in open_now:
