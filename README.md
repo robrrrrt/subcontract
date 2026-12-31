@@ -176,6 +176,26 @@ single job.
 | `--cwd`, `--task`, `--id` | Working folder, task text instead of stdin, job id label. Lookup prefers a full ID, then an exact label, then a unique substring. | |
 | `--dry-run` | Preview prompts. Both dry runs (stderr) and results include `brief_words` and `warnings`. Above `brief_warn_words` (300 by default, 0 disables), `long_brief` is advisory. The original brief stays in `task.txt`. | |
 
+### Hand off a result
+
+```sh
+subcontract run --after first --id retry --model second-model --write src \
+  --defect defect.txt --evidence failing.log --task 'Correct the reported behavior.'
+```
+
+`--after JOB` uses the finished job's original working directory and baseline,
+including its uncommitted and untracked files. It applies the saved patch in
+a new snapshot and gives the worker a copy of the diff. Add `--fresh` to
+discard the patch. Both modes leave your checkout alone. Keep the original
+job until the new snapshot starts. Supply the new scope and checks again.
+Scope checks cover the combined patch. Review and apply only the final job.
+
+`--defect FILE` adds a UTF-8 note to the prompt and saves it as `defect.txt`.
+Repeat `--evidence FILE` for logs or other files. Paths resolve from the
+invoking directory. Copies live in the job outside the patch and are visible
+to the worker, so remove sensitive data first. `list` and job results show
+`follows`, `step` (`first`, `fix`, `fresh`), model, status, seconds and patch bytes.
+
 ### Network and web access
 
 The network is **off** by default: the worker and its checks reach only the
