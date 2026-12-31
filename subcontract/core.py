@@ -229,7 +229,7 @@ def endpoint(cfg, name=None):
     return cfg["endpoints"][name]
 
 
-def select_endpoint(cfg, name=None, model=None, compatible=None):
+def select_endpoint(cfg, name=None, model=None, compatible=None, *, preload=False):
     """Probe once per candidate. A single or forced endpoint can still queue at the gateway."""
     names = [name] if name else cfg["endpoint_order"]
     skipped = []
@@ -242,6 +242,18 @@ def select_endpoint(cfg, name=None, model=None, compatible=None):
             cap = limiter(cfg, ep, server_max(info)).snapshot()
             if len(names) > 1 and cap["requests_in_flight"] + cap["requests_waiting"] >= cap["request_limit"]:
                 raise Problem("no-free-slot")
+            server = info.get("server_admin") or {}
+            if preload and server.get("model_loaded") is False:
+                adapter = SERVERS[ep["server"]]
+                timeout = min(900, max(120, 3 * server["load_estimate_seconds"]))
+                try:
+                    info["model_load_seconds"] = adapter.preload(ep, model or ep["model"], timeout)
+                except RuntimeError as exc:
+                    raise Problem(str(exc)) from exc
+                # A loaded model can have a smaller context than the advertised maximum.
+                loaded = adapter.server_info(ep, model or ep["model"], cfg["ready_timeout_seconds"])
+                if loaded.get("model_loaded"):
+                    info["server_admin"] = loaded
         except Problem as exc:
             if len(names) == 1:
                 raise
@@ -290,7 +302,8 @@ def probe(cfg, ep, model):
         s = http_json(ep, "/api/status", t)
         out.update(loaded=s.get("loaded_models"), queue=s.get("active_requests", 0) + s.get("waiting_requests", 0))
         out["own_jobs"] = busy_slots(cfg)
-        foreign = out["queue"] - out["own_jobs"]
+        # Jobs holding a worker slot can be using another endpoint or still starting up.
+        foreign = out["queue"] - limiter(cfg, ep).snapshot()["requests_in_flight"]
         if foreign > cfg["max_queue"]:
             raise Problem(f"server busy: {foreign} other requests active or waiting (max_queue {cfg['max_queue']})")
     except (OSError, ValueError, http.client.HTTPException, TypeError, AttributeError):

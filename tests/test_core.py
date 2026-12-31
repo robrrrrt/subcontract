@@ -143,6 +143,20 @@ class EndpointFallback(unittest.TestCase):
         self.assertEqual(info["skipped"][0]["reason"], "no-free-slot")
         self.assertEqual([call.args[2] for call in probe.call_args_list], ["override", "override"])
 
+    @mock.patch.object(core.server_omlx, "preload", side_effect=RuntimeError("HTTP 507: insufficient memory"))
+    @mock.patch.object(core, "probe")
+    def test_run_skips_failed_preload_before_starting_worker(self, probe, preload):
+        self.endpoints["one"].update(server="omlx", server_admin=True)
+        cfg = config(endpoint=["one", "two"], endpoints=self.endpoints)
+        cold = {"server_admin": {"model_loaded": False, "load_estimate_seconds": 30}}
+        probe.side_effect = [cold, {}, cold]
+        ep, info = core.select_endpoint(cfg, preload=True)
+        self.assertEqual(ep["name"], "two")
+        self.assertIn("507", info["skipped"][0]["reason"])
+        with self.assertRaisesRegex(core.Problem, "507"):
+            core.select_endpoint(cfg, "one", preload=True)
+        self.assertEqual(preload.call_count, 2)
+
 
 class Selection(unittest.TestCase):
     def test_auto_matches_parent(self):

@@ -4,6 +4,7 @@ The worker (Claude Code or Codex CLI) edits a private snapshot inside the OS san
 bubblewrap on Linux); the host is read-only to it. The parent reviews the returned patch and applies it with `apply`.
 Setup: `subcontract install`. Configuration: ~/.config/subcontract/config.toml."""
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -61,21 +62,6 @@ def cmd_run(cfg, args):
             network_rules.rule(item)
     except ValueError as e:
         raise Problem(str(e)) from e
-    if args.dry_run:
-        ep = core.endpoint(cfg, args.endpoint)
-    else:
-        ep, info = core.select_endpoint(cfg, args.endpoint, args.model, lambda ep: H.select(cfg, ep, args.harness))
-    h, why = H.select(cfg, ep, args.harness)
-    network = args.network or (cfg["network"] and not args.allow_host)
-    # --web: the server's search and fetch through the web MCP bridge when the endpoint has them (any harness,
-    # network on or off); otherwise the harness's own fetch tool, which needs the worker's network.
-    bridge = args.web and ep["web"]
-    native = list(h.web_tools) if args.web and not bridge else []
-    if args.web and not bridge and not (native and network):
-        raise Problem(f"--web needs an endpoint with web = true (the server's search and fetch), or --network "
-                      f"with a harness that fetches by itself (claude-code); endpoint {ep['name']} has web = false")
-    web_names = ["web_search", "web_fetch"] if bridge else native
-    model = args.model or ep["model"]
     timeout = args.timeout or cfg["timeout_seconds"]
     if not core.RANGES["timeout_seconds"][0] <= timeout <= core.RANGES["timeout_seconds"][1]:
         raise Problem("--timeout must be within 60..14400 seconds")
@@ -87,6 +73,28 @@ def cmd_run(cfg, args):
         raise Problem(f"--kind {kind} needs at least one --write path")
     if kind not in core.WRITING_KINDS and args.write:
         raise Problem(f"--kind {kind} is read-only; drop --write or use change/tests")
+    with contextlib.nullcontext() if args.dry_run else core.take_slot(cfg):
+        return run_job(cfg, args, task, allowed, cwd, kind, timeout)
+
+
+def run_job(cfg, args, task, allowed, cwd, kind, timeout):
+    network = args.network or (cfg["network"] and not args.allow_host)
+
+    def compatible(ep):
+        h, why = H.select(cfg, ep, args.harness)
+        if args.web and not ep["web"] and not (h.web_tools and network):
+            raise Problem(f"endpoint {ep['name']} needs web = true or a web-capable harness with --network")
+        return h, why
+
+    if args.dry_run:
+        ep = core.endpoint(cfg, args.endpoint)
+    else:
+        ep, info = core.select_endpoint(cfg, args.endpoint, args.model, compatible, preload=True)
+    h, why = compatible(ep)
+    bridge = args.web and ep["web"]
+    native = list(h.web_tools) if args.web and not bridge else []
+    web_names = ["web_search", "web_fetch"] if bridge else native
+    model = args.model or ep["model"]
     system = core.compose_system(h, kind, cwd, cfg, web_names, network)
     if args.allow_host:
         system += "\nUse the HTTP(S) proxy for these additional destinations: " + ", ".join(args.allow_host) + ".\n"
@@ -103,19 +111,7 @@ def cmd_run(cfg, args):
     if server and "error" not in server:
         if not server["force_sampling"]:  # the model's sampling on the server fills what the endpoint leaves unset
             ep = dict(ep, sampling={**server["model_sampling"], **ep["sampling"]})
-    slot = core.take_slot(cfg)
-    load_seconds = None
-    if server and "error" not in server and not server["model_loaded"]:
-        try:  # load now, so a cold load doesn't eat into the worker's time
-            load_seconds = core.SERVERS[ep["server"]].preload(ep, model, min(900, max(120, 3 * server["load_estimate_seconds"])))
-            if ep["server"] == "ollama":
-                # The running context may be smaller than the model's advertised maximum.
-                loaded = core.SERVERS["ollama"].server_info(ep, model, cfg["ready_timeout_seconds"])
-                if loaded.get("model_loaded"):
-                    server = loaded
-        except RuntimeError as e:
-            slot.close()
-            raise Problem(str(e))
+    load_seconds = info.get("model_load_seconds")
     gateway = core.Gateway(cfg, ep, core.server_max(info), args.allow_host)
     jid = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", args.id or "job")[:40]
     job = core.STATE / "jobs" / jid
@@ -270,7 +266,6 @@ def cmd_run(cfg, args):
             and result["checks_passed"] is not False else 1
     finally:
         gateway.close()
-        slot.close()
 
 
 def job_harness(job):
