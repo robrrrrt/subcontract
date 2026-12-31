@@ -34,3 +34,15 @@ jobs:
           subcontract uninstall
       - name: State, snapshots, patches and installation
         run: python -m unittest discover -s tests -k StateLocks -k SnapshotAndApply -k InstallRoundTrip -k LimiterLogic
+      - name: Identify WSL2 test capability
+        if: matrix.python == '3.13'
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
+          Get-CimInstance Win32_Processor | Select-Object VirtualizationFirmwareEnabled,VMMonitorModeExtensions
+          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object State
+          if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+            wsl.exe --status
+            wsl.exe --list --verbose
+          }
+          exit 0
